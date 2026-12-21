@@ -1,0 +1,32 @@
+[package]
+name = "motionsmith"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ab_glyph = "0.2"
+anyhow = "1.0.105"
+cpal = "0.18.2"
+crossbeam-channel = "0.5.17"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11", "accesskit", "clipboard", "persistence"] }
+egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
+egui_dock = { version = "0.23.0", features = ["serde"] }
+epaint_default_fonts = "0.38.1"
+ffmpeg-the-third = { version = "6.0.0", default-features = false, features = ["codec", "format"] }
+parking_lot = "0.13.0"
+rayon = "1"
+resvg = "0.51.0"
+rfd = "0.18.0"
+ron = "0.12.3"
+rubato = "5.1.1"
+serde = { version = "1.0.230", features = ["derive"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
