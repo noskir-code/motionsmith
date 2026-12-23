@@ -106,9 +106,52 @@ pub enum EffectKind {
     Snow,
     Rain,
     Sparkles,
+    // ---- pro colour & finishing (see effects_more.rs)
+    ShadowsHighlights,
+    Clarity,
+    Dehaze,
+    SelectiveColor,
+    ColorReplace,
+    LensDistortion,
+    NeonEdges,
+    Tile,
+    PolarCoordinates,
+    Strobe,
+    Dither,
+    /// Holds frames at a lower rate (a time effect, see render::held_time).
+    LowFrameRate,
+    // ---- film emulation, optical glows & beauty (see effects_pro.rs)
+    FilmEmulation,
+    Halation,
+    Diffusion,
+    LightRays,
+    StarGlint,
+    Prism,
+    SkinSmooth,
+    // ---- lens & colour push (see effects_lens.rs)
+    LensDefocus,
+    Oversaturate,
+    OverContrast,
+    HueTint,
+    ColorAdjust,
+    // ---- comic book & cartoon (see effects_comic.rs)
+    ComicBook,
+    Manga,
+    CelShade,
+    SpeedLines,
+    ComicPanel,
+    // ---- weather (see effects_weather.rs)
+    WindowRain,
+    WindowShower,
+    Mist,
+    Fog,
     // ---- DaVinci Resolve style grading
     ColorWheels,
     Lut,
+    /// Node-based compositing graph (see graph.rs).
+    NodeGraph,
+    /// Third-party OpenFX plugin (see ofx/). Not listed in ALL.
+    OfxPlugin,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -136,7 +179,7 @@ macro_rules! pd {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 58] = [
+    pub const ALL: [EffectKind; 92] = [
         EffectKind::BrightnessContrast,
         EffectKind::Exposure,
         EffectKind::HueSaturation,
@@ -193,8 +236,42 @@ impl EffectKind {
         EffectKind::Snow,
         EffectKind::Rain,
         EffectKind::Sparkles,
-    EffectKind::ColorWheels,
-    EffectKind::Lut,
+        EffectKind::ShadowsHighlights,
+        EffectKind::Clarity,
+        EffectKind::Dehaze,
+        EffectKind::SelectiveColor,
+        EffectKind::ColorReplace,
+        EffectKind::LensDistortion,
+        EffectKind::NeonEdges,
+        EffectKind::Tile,
+        EffectKind::PolarCoordinates,
+        EffectKind::Strobe,
+        EffectKind::Dither,
+        EffectKind::LowFrameRate,
+        EffectKind::FilmEmulation,
+        EffectKind::Halation,
+        EffectKind::Diffusion,
+        EffectKind::LightRays,
+        EffectKind::StarGlint,
+        EffectKind::Prism,
+        EffectKind::SkinSmooth,
+        EffectKind::LensDefocus,
+        EffectKind::Oversaturate,
+        EffectKind::OverContrast,
+        EffectKind::HueTint,
+        EffectKind::ColorAdjust,
+        EffectKind::ComicBook,
+        EffectKind::Manga,
+        EffectKind::CelShade,
+        EffectKind::SpeedLines,
+        EffectKind::ComicPanel,
+        EffectKind::WindowRain,
+        EffectKind::WindowShower,
+        EffectKind::Mist,
+        EffectKind::Fog,
+        EffectKind::ColorWheels,
+        EffectKind::Lut,
+        EffectKind::NodeGraph,
     ];
 
     pub fn label(self) -> &'static str {
@@ -300,7 +377,16 @@ impl EffectKind {
             FindEdges => pd!(p("Amount", 0.0, 100.0, 100.0), p("Invert", 0.0, 1.0, 0.0)),
             Emboss => pd!(p("Strength", 0.0, 10.0, 2.0), p("Blend", 0.0, 100.0, 0.0)),
             ChromaticAberration => pd!(px("Offset", 0.0, 50.0, 6.0)),
-            OldFilm => pd!(p("Amount", 0.0, 100.0, 80.0)),
+            OldFilm => pd!(
+                p("Amount", 0.0, 100.0, 80.0),
+                p("Look", 0.0, 2.0, 0.0),
+                p("Grain", 0.0, 100.0, 55.0),
+                p("Scratches", 0.0, 100.0, 50.0),
+                p("Dust & Hair", 0.0, 100.0, 50.0),
+                p("Gate Weave", 0.0, 100.0, 40.0),
+                p("Flicker", 0.0, 100.0, 50.0),
+                p("Vignette", 0.0, 100.0, 60.0),
+            ),
             Flip => pd!(p("Horizontal", 0.0, 1.0, 1.0), p("Vertical", 0.0, 1.0, 0.0)),
             ChromaKey => pd!(
                 p("Tolerance", 0.0, 100.0, 30.0),
@@ -330,6 +416,11 @@ impl EffectKind {
             Vignette => Some(("Color", [0.0, 0.0, 0.0, 1.0])),
             k => crate::effects_extra::color_param(k),
         }
+    }
+
+    /// Labels when a parameter is a choice (shown as a dropdown).
+    pub fn choices(self, idx: usize) -> Option<&'static [&'static str]> {
+        crate::effects_pro::choices(self, idx)
     }
 
     /// Optional second colour parameter.
@@ -364,7 +455,7 @@ impl EffectKind {
             FindEdges => "Outline edges.",
             Emboss => "Relief look.",
             ChromaticAberration => "RGB channel split lens effect.",
-            OldFilm => "Sepia, grain, flicker, scratches and vignette.",
+            OldFilm => "Projected old film: sepia, B&W or faded colour, clumpy grain, gate weave, uneven flicker, running scratches, dust and hairs, soft focus and a burnt vignette.",
             Flip => "Mirror horizontally and/or vertically.",
             ChromaKey => "Remove a background colour (green/blue screen).",
             LumaKey => "Key out dark (or bright) areas.",
@@ -393,6 +484,12 @@ pub struct Effect {
     /// External file used by the effect (e.g. a .cube LUT).
     #[serde(default)]
     pub file: Option<std::path::PathBuf>,
+    /// Node graph (kind == NodeGraph).
+    #[serde(default)]
+    pub graph: Option<crate::graph::NodeGraph>,
+    /// OpenFX plugin and its parameter values (kind == OfxPlugin).
+    #[serde(default)]
+    pub ofx: Option<crate::ofx::OfxEffectData>,
 }
 
 fn white() -> [f32; 4] {
@@ -484,7 +581,31 @@ impl Effect {
             mix: 100.0,
             mask: None,
             file: None,
+            graph: if kind == EffectKind::NodeGraph { Some(Default::default()) } else { None },
+            ofx: None,
         }
+    }
+
+    /// An OpenFX plugin effect with the plugin's default values.
+    pub fn from_ofx(info: &crate::ofx::PluginInfo) -> Self {
+        let mut e = Effect::new(EffectKind::OfxPlugin);
+        e.ofx = Some(crate::ofx::OfxEffectData::from_info(info));
+        e
+    }
+
+    /// Display name (plugin name for OpenFX effects).
+    pub fn title(&self) -> String {
+        match &self.ofx {
+            Some(o) => format!("{} (OFX)", o.label),
+            None => self.kind.label().to_string(),
+        }
+    }
+
+    /// A node-graph effect wrapping `g`.
+    pub fn from_graph(g: crate::graph::NodeGraph) -> Self {
+        let mut e = Effect::new(EffectKind::NodeGraph);
+        e.graph = Some(g);
+        e
     }
 
     /// Fix up after loading an older project with a different param count.
@@ -533,12 +654,30 @@ pub fn apply_full(effect: &Effect, img: &mut Img, cx: &FxCtx) {
     });
 }
 
-pub fn apply(effect: &Effect, img: &mut Img, cx: &FxCtx) {
-    if !effect.enabled {
-        return;
+/// Apply a stack of effects. Runs of per-pixel colour effects (exposure,
+/// levels, hue, wheels, LUTs…) are fused into a single pass over the image.
+pub fn apply_chain(effects: &[Effect], img: &mut Img, cx: &FxCtx) {
+    let mut run: Vec<crate::pixelops::Step> = Vec::new();
+    for e in effects {
+        if !e.enabled || e.mix <= 0.0 {
+            continue;
+        }
+        if let Some(step) = crate::pixelops::step_for(e, cx) {
+            run.push(step);
+            continue;
+        }
+        crate::pixelops::run(img, &run);
+        run.clear();
+        apply_full(e, img, cx);
     }
+    crate::pixelops::run(img, &run);
+}
+
+/// An effect's parameters at `cx.local_t`, clamped to their ranges and with
+/// pixel sizes scaled to the output.
+pub fn param_values(effect: &Effect, cx: &FxCtx) -> Vec<f32> {
     let defs = effect.kind.params();
-    let v: Vec<f32> = effect
+    let mut v: Vec<f32> = effect
         .params
         .iter()
         .zip(defs)
@@ -547,133 +686,28 @@ pub fn apply(effect: &Effect, img: &mut Img, cx: &FxCtx) {
             if d.pixels { x * cx.scale } else { x }
         })
         .collect();
+    // effects saved before a parameter was added (presets, older projects)
+    for d in &defs[v.len().min(defs.len())..] {
+        v.push(if d.pixels { d.default * cx.scale } else { d.default });
+    }
+    v
+}
+
+pub fn apply(effect: &Effect, img: &mut Img, cx: &FxCtx) {
+    if !effect.enabled {
+        return;
+    }
+    let v = param_values(effect, cx);
+    // per-pixel colour operations (shared with the fused runs and the GPU)
+    if let Some(op) = crate::pixelops::PixelOp::new(effect, &v) {
+        img.map_straight(|p, _, _| op.apply(p));
+        return;
+    }
     let col = effect.color;
     use EffectKind::*;
     match effect.kind {
-        BrightnessContrast => {
-            let b = v[0] / 100.0 * 0.5;
-            let c = v[1] / 100.0;
-            let k = if c >= 0.0 { 1.0 / (1.0 - c * 0.99) } else { 1.0 + c };
-            img.map_straight(|p, _, _| {
-                for ch in p.iter_mut() {
-                    *ch = (*ch - 0.5) * k + 0.5 + b;
-                }
-            });
-        }
-        Exposure => {
-            let gain = 2f32.powf(v[0]);
-            let off = v[1];
-            let g = 1.0 / v[2].max(0.01);
-            img.map_straight(|p, _, _| {
-                for ch in p.iter_mut() {
-                    *ch = ((*ch * gain + off).max(0.0)).powf(g);
-                }
-            });
-        }
-        HueSaturation => {
-            let hue = v[0];
-            let sat = 1.0 + v[1] / 100.0;
-            let light = v[2] / 100.0;
-            img.map_straight(|p, _, _| {
-                let (mut h, mut s, mut l) = rgb_to_hsl(*p);
-                h = (h + hue / 360.0).rem_euclid(1.0);
-                s = (s * sat).clamp(0.0, 1.0);
-                l = if light >= 0.0 { l + (1.0 - l) * light } else { l * (1.0 + light) };
-                *p = hsl_to_rgb(h, s, l);
-            });
-        }
-        Vibrance => {
-            let amt = v[0] / 100.0;
-            img.map_straight(|p, _, _| {
-                let mx = p[0].max(p[1]).max(p[2]);
-                let mn = p[0].min(p[1]).min(p[2]);
-                let sat = mx - mn;
-                let k = 1.0 + amt * (1.0 - sat) * 1.5;
-                let l = luma(p);
-                for ch in p.iter_mut() {
-                    *ch = l + (*ch - l) * k;
-                }
-            });
-        }
-        Temperature => {
-            let t = v[0] / 100.0 * 0.25;
-            let tint = v[1] / 100.0 * 0.2;
-            img.map_straight(|p, _, _| {
-                p[0] += t;
-                p[2] -= t;
-                p[1] -= tint;
-                p[0] += tint * 0.5;
-                p[2] += tint * 0.5;
-            });
-        }
-        Levels => {
-            let ib = v[0] / 255.0;
-            let iw = (v[1] / 255.0).max(ib + 1e-3);
-            let g = 1.0 / v[2].max(0.01);
-            let ob = v[3] / 255.0;
-            let ow = v[4] / 255.0;
-            img.map_straight(|p, _, _| {
-                for ch in p.iter_mut() {
-                    let x = ((*ch - ib) / (iw - ib)).clamp(0.0, 1.0).powf(g);
-                    *ch = ob + x * (ow - ob);
-                }
-            });
-        }
-        LiftGammaGain => {
-            let (lift, gamma, gain) = (v[0], 1.0 / v[1].max(0.01), v[2]);
-            img.map_straight(|p, _, _| {
-                for ch in p.iter_mut() {
-                    let x = (*ch * gain + lift * (1.0 - *ch)).max(0.0);
-                    *ch = x.powf(gamma);
-                }
-            });
-        }
-        Tint => {
-            let amt = v[0] / 100.0;
-            img.map_straight(|p, _, _| {
-                let l = luma(p);
-                for i in 0..3 {
-                    let t = col[i] * l;
-                    p[i] += (t - p[i]) * amt;
-                }
-            });
-        }
-        BlackWhite => {
-            let amt = v[0] / 100.0;
-            img.map_straight(|p, _, _| {
-                let l = luma(p);
-                for ch in p.iter_mut() {
-                    *ch += (l - *ch) * amt;
-                }
-            });
-        }
-        Sepia => {
-            let amt = v[0] / 100.0;
-            img.map_straight(|p, _, _| sepia(p, amt));
-        }
-        Invert => {
-            let amt = v[0] / 100.0;
-            img.map_straight(|p, _, _| {
-                for ch in p.iter_mut() {
-                    *ch += (1.0 - 2.0 * *ch) * amt;
-                }
-            });
-        }
-        Posterize => {
-            let n = v[0].round().max(2.0) - 1.0;
-            img.map_straight(|p, _, _| {
-                for ch in p.iter_mut() {
-                    *ch = (*ch * n).round() / n;
-                }
-            });
-        }
-        Threshold => {
-            let lv = v[0] / 255.0;
-            img.map_straight(|p, _, _| {
-                let o = if luma(p) >= lv { 1.0 } else { 0.0 };
-                *p = [o; 3];
-            });
-        }
+        // handled by PixelOp above (a LUT that can't be read does nothing)
+        BrightnessContrast | Exposure | HueSaturation | Vibrance | Temperature | Levels | LiftGammaGain | Tint | BlackWhite | Sepia | Invert | Posterize | Threshold => {}
         Vignette => vignette(img, v[0] / 100.0, v[1] / 100.0, v[2] / 100.0, col),
         GaussianBlur => {
             let sigma = v[0] / 2.0;
@@ -697,7 +731,7 @@ pub fn apply(effect: &Effect, img: &mut Img, cx: &FxCtx) {
         FindEdges => find_edges(img, v[0] / 100.0, v[1] > 0.5),
         Emboss => emboss(img, v[0], v[1] / 100.0),
         ChromaticAberration => chromatic(img, v[0]),
-        OldFilm => old_film(img, v[0] / 100.0, cx.time, cx.scale),
+        OldFilm => old_film(img, &v, cx.time, cx.scale),
         Flip => {
             let (fh, fv) = (v[0] > 0.5, v[1] > 0.5);
             if fh || fv {
@@ -773,8 +807,19 @@ pub fn apply(effect: &Effect, img: &mut Img, cx: &FxCtx) {
                 }
             });
         }
-        EffectKind::Lut => crate::grading::apply_lut(effect.file.as_deref(), v[0] / 100.0, img),
-        EffectKind::ColorWheels => crate::grading::apply_wheels(&v, img),
+        // a time effect: the renderer holds the clip's time (render::held_time)
+        EffectKind::Lut | EffectKind::LowFrameRate => {}
+        EffectKind::NodeGraph => {
+            if let Some(g) = &effect.graph {
+                *img = g.eval(img, cx);
+            }
+        }
+        EffectKind::OfxPlugin => {
+            if let Some(o) = &effect.ofx {
+                crate::ofx::apply(o, img, cx);
+            }
+        }
+        EffectKind::ColorWheels => {}
         k => crate::effects_extra::apply(k, &v, col, effect.color2, img, cx),
     }
 }
@@ -1062,38 +1107,212 @@ fn chromatic(img: &mut Img, off: f32) {
     });
 }
 
-fn old_film(img: &mut Img, amt: f32, time: f64, scale: f32) {
-    let frame = (time * 24.0) as u32;
-    let flicker = 1.0 + (rand01(frame, 7, 3) - 0.5) * 0.15 * amt;
-    let scratch_x = rand01(frame / 3, 11, 5);
-    let has_scratch = rand01(frame / 3, 13, 9) > 0.4;
-    let (w, h) = (img.w as f32, img.h as f32);
-    let wi = img.w;
-    let grain_seed = frame;
-    img.px.par_chunks_mut(wi).enumerate().for_each(|(y, row)| {
-        for (x, p) in row.iter_mut().enumerate() {
-            let a = p[3];
-            if a <= 1e-6 {
+/// Smooth value noise over frames (for weave / flicker drift).
+fn drift(t: f32, seed: u32) -> f32 {
+    let i = t.floor();
+    let f = t - i;
+    let f = f * f * (3.0 - 2.0 * f);
+    let a = rand01(i as u32, seed, 1) - 0.5;
+    let b = rand01(i as u32 + 1, seed, 1) - 0.5;
+    a + (b - a) * f
+}
+
+/// What one frame of the old film look does (shared with the GPU).
+pub(crate) struct OldFilmFrame {
+    pub amt: f32,
+    pub look: u32,
+    pub grain: f32,
+    pub vign: f32,
+    /// Gate weave offset.
+    pub wx: f32,
+    pub wy: f32,
+    /// Projector lens softness (blur sigma, 0 = none).
+    pub soft: f32,
+    pub gain: f32,
+    pub gx: f32,
+    pub gy: f32,
+    /// Scratches: x, width, strength, bright, seed.
+    pub lines: Vec<(f32, f32, f32, bool, u32)>,
+    pub gseed: u32,
+    pub lift: f32,
+    pub sc: f32,
+    /// Dust and hair: x, y, radius, tone, painted in order.
+    pub dust: Vec<[f32; 4]>,
+}
+
+pub(crate) fn old_film_frame(v: &[f32], time: f64, scale: f32, w: usize, h: usize) -> Option<OldFilmFrame> {
+    let amt = v[0] / 100.0;
+    let look = v[1].round() as u32;
+    let grain = v[2] / 100.0 * amt;
+    let scratches = v[3] / 100.0 * amt;
+    let dust = v[4] / 100.0 * amt;
+    let weave = v[5] / 100.0 * amt;
+    let flick = v[6] / 100.0 * amt;
+    let vign = v[7] / 100.0 * amt;
+    if w == 0 || h == 0 || amt <= 0.0 {
+        return None;
+    }
+    // old projectors ran near 18 fps: defects change on that beat
+    let ft = time as f32 * 18.0;
+    let frame = ft.floor() as u32;
+    let (fw, fh) = (w as f32, h as f32);
+    let sc = scale.max(0.25);
+
+    // gate weave: the frame wanders a little, mostly vertically, plus a rare jump
+    let jump = if rand01(frame, 41, 2) > 0.985 { (rand01(frame, 43, 2) - 0.5) * 18.0 } else { 0.0 };
+    let wx = (drift(ft * 0.7, 3) * 2.2 + (rand01(frame, 5, 7) - 0.5) * 0.6) * weave * sc;
+    let wy = (drift(ft * 0.5, 9) * 4.0 + (rand01(frame, 6, 7) - 0.5) * 1.0) * weave * sc + jump * weave * sc;
+    // the lens of a projector is never perfectly sharp
+    let soft = 0.6 * amt * sc;
+
+    // brightness: frame flicker + uneven exposure across the frame + rare flash
+    let flash = if rand01(frame, 51, 3) > 0.992 { 0.35 } else { 0.0 };
+    let gain = 1.0 + (rand01(frame, 7, 3) - 0.5) * 0.22 * flick + drift(ft * 0.3, 21) * 0.12 * flick + flash * flick;
+    let (gx, gy) = (drift(ft * 0.4, 31) * 0.25 * flick, drift(ft * 0.4, 33) * 0.25 * flick);
+
+    // scratches: 0..4 vertical lines that persist and drift, broken along their length
+    let mut lines: Vec<(f32, f32, f32, bool, u32)> = Vec::new();
+    for s in 0..4u32 {
+        let life = 9 + s * 5;
+        let epoch = (frame + s * 7) / life;
+        if rand01(epoch, 60 + s, 1) > 0.25 + scratches * 0.6 {
+            continue;
+        }
+        let age = ((frame + s * 7) % life) as f32;
+        let x = rand01(epoch, 70 + s, 1) * fw + (age * (rand01(epoch, 80 + s, 1) - 0.5) * 2.0 + (rand01(frame, 90 + s, 1) - 0.5) * 2.5) * sc;
+        let width = (0.7 + rand01(epoch, 95 + s, 1) * 1.6) * sc;
+        let strength = (0.25 + rand01(epoch, 99 + s, 1) * 0.5) * scratches;
+        // most scratches on a print are bright (the emulsion is gone), some dark
+        lines.push((x, width, strength, rand01(epoch, 105 + s, 1) > 0.25, epoch * 31 + s));
+    }
+
+    // dust specks and hairs, different on every frame
+    let mut specks: Vec<[f32; 4]> = Vec::new();
+    if dust > 0.0 {
+        let n = (dust * 14.0 * rand01(frame, 200, 1).powf(0.5)).round() as u32;
+        for i in 0..n + 1 {
+            let is_hair = i == n;
+            if is_hair && rand01(frame / 3, 210, 1) > dust * 0.45 {
                 continue;
             }
-            let mut c = [p[0] / a, p[1] / a, p[2] / a];
-            sepia(&mut c, amt * 0.85);
-            let g = (rand01(x as u32 / 2, y as u32 / 2, grain_seed) - 0.5) * 0.18 * amt;
-            let dx = (x as f32 + 0.5) / w * 2.0 - 1.0;
-            let dy = (y as f32 + 0.5) / h * 2.0 - 1.0;
-            let vig = 1.0 - (dx * dx + dy * dy).powf(1.5) * 0.45 * amt;
-            let mut sc = 0.0;
-            if has_scratch && ((x as f32 / w) - scratch_x).abs() * w < 1.2 * scale.max(0.5) {
-                sc = 0.35 * amt;
+            let cx = rand01(frame, 220 + i, 1) * fw;
+            let cy = rand01(frame, 240 + i, 1) * fh;
+            let dark = rand01(frame, 260 + i, 1) > 0.3;
+            let tone = if dark { 0.03 } else { 0.95 };
+            if is_hair {
+                // a curly hair caught in the gate
+                let len = (30.0 + rand01(frame / 3, 270, 1) * 70.0) * sc;
+                let a0 = rand01(frame / 3, 280, 1) * std::f32::consts::TAU;
+                let curl = (rand01(frame / 3, 290, 1) - 0.5) * 0.12 / sc;
+                let (mut x, mut y, mut a) = (rand01(frame / 3, 300, 1) * fw, rand01(frame / 3, 310, 1) * fh, a0);
+                let steps = (len / (0.8 * sc)).max(2.0) as usize;
+                for _ in 0..steps {
+                    specks.push([x, y, 0.55 * sc, tone]);
+                    x += a.cos() * 0.8 * sc;
+                    y += a.sin() * 0.8 * sc;
+                    a += curl;
+                }
+            } else {
+                let r = (0.8 + rand01(frame, 330 + i, 1).powi(3) * 4.5) * sc;
+                // irregular speck: a few overlapping blobs
+                for b in 0..3u32 {
+                    let o = r * 0.6;
+                    specks.push([cx + (rand01(frame, 350 + i * 3 + b, 1) - 0.5) * o, cy + (rand01(frame, 380 + i * 3 + b, 1) - 0.5) * o, r * (0.5 + 0.5 * rand01(frame, 410 + i * 3 + b, 1)), tone]);
+                }
+            }
+        }
+    }
+    Some(OldFilmFrame { amt, look, grain, vign, wx, wy, soft, gain, gx, gy, lines, gseed: frame.wrapping_mul(2654435761), lift: 0.05 * amt, sc, dust: specks })
+}
+
+fn old_film(img: &mut Img, v: &[f32], time: f64, scale: f32) {
+    let (w, h) = (img.w, img.h);
+    let Some(f) = old_film_frame(v, time, scale, w, h) else { return };
+    let (amt, look, grain, vign, sc) = (f.amt, f.look, f.grain, f.vign, f.sc);
+    let (fw, fh) = (w as f32, h as f32);
+    let mut src = img.clone();
+    if f.soft > 0.3 {
+        img::gaussian_blur(&mut src, f.soft, f.soft);
+    }
+    let (wx, wy, gain, gx, gy, gseed, lift) = (f.wx, f.wy, f.gain, f.gx, f.gy, f.gseed, f.lift);
+    let lines = &f.lines;
+    img.px.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, p) in row.iter_mut().enumerate() {
+            let s = src.sample_clamped(x as f32 + 0.5 - wx, y as f32 + 0.5 - wy);
+            let a = s[3];
+            if a <= 1e-6 {
+                *p = [0.0; 4];
+                continue;
+            }
+            let mut c = [s[0] / a, s[1] / a, s[2] / a];
+            match look {
+                1 => {
+                    let l = luma(&c);
+                    c = [l, l, l * 0.98];
+                }
+                2 => {
+                    // faded colour print: low saturation, warm-magenta cast, soft blacks
+                    let l = luma(&c);
+                    for ch in c.iter_mut() {
+                        *ch = l + (*ch - l) * (1.0 - 0.45 * amt);
+                    }
+                    c[0] += 0.05 * amt * (1.0 - c[0]);
+                    c[1] -= 0.015 * amt;
+                    c[2] -= 0.06 * amt * c[2];
+                }
+                _ => sepia(&mut c, amt * 0.9),
+            }
+            let (nx, ny) = ((x as f32 + 0.5) / fw * 2.0 - 1.0, (y as f32 + 0.5) / fh * 2.0 - 1.0);
+            // contrast of print stock: lifted blacks, rolled-off highlights
+            for ch in c.iter_mut() {
+                let t = (*ch - 0.5) * (1.0 + 0.25 * amt) + 0.5;
+                *ch = lift + (1.0 - lift - 0.04 * amt) * t.clamp(0.0, 1.0);
+            }
+            let l = luma(&c);
+            let fine = rand01(x as u32 ^ gseed, y as u32, gseed) - 0.5;
+            let clump = rand01((x as f32 / (2.5 * sc)) as u32, (y as f32 / (2.5 * sc)) as u32, gseed ^ 0x55) - 0.5;
+            let g = (fine * 0.5 + clump * 0.8) * 0.22 * grain * (0.35 + 1.3 * l * (1.0 - l));
+            // irregular, burnt-edge vignette
+            let edge = (nx * nx * 0.9 + ny * ny).sqrt() + drift(nx * 3.0 + ny * 2.0 + 10.0, 17) * 0.08;
+            let vig = 1.0 - ((edge - 0.55).max(0.0) / 0.9).powf(1.6) * 0.9 * vign;
+            let mut k = gain * (1.0 + gx * nx + gy * ny) * vig.max(0.0);
+            let mut add = g;
+            for &(lx, lw, ls, bright, seed) in lines {
+                let d = (x as f32 + 0.5 - lx).abs();
+                if d < lw * 2.0 {
+                    // broken along its length
+                    let seg = rand01(seed, (y as f32 / (40.0 * sc)) as u32, 3);
+                    if seg > 0.18 {
+                        let m = (1.0 - d / (lw * 2.0)).powi(2) * ls;
+                        if bright { add += m * 0.8 } else { k *= 1.0 - m * 0.8 }
+                    }
+                }
             }
             for ch in c.iter_mut() {
-                *ch = ((*ch * flicker + g) * vig + sc).clamp(0.0, 1.0);
+                *ch = (*ch * k + add).clamp(0.0, 1.0);
             }
-            p[0] = c[0] * a;
-            p[1] = c[1] * a;
-            p[2] = c[2] * a;
+            *p = [c[0] * a, c[1] * a, c[2] * a, a];
         }
     });
+
+    for [dx, dy, r, tone] in f.dust {
+        let (x0, x1) = (((dx - r - 1.0).max(0.0)) as usize, ((dx + r + 1.0).min(fw - 1.0)).max(0.0) as usize);
+        let (y0, y1) = (((dy - r - 1.0).max(0.0)) as usize, ((dy + r + 1.0).min(fh - 1.0)).max(0.0) as usize);
+        for y in y0..=y1.min(h - 1) {
+            for x in x0..=x1.min(w - 1) {
+                let d = ((x as f32 + 0.5 - dx).powi(2) + (y as f32 + 0.5 - dy).powi(2)).sqrt();
+                let m = (r + 0.5 - d).clamp(0.0, 1.0) * 0.85;
+                if m <= 0.0 {
+                    continue;
+                }
+                let p = &mut img.px[y * w + x];
+                let a = p[3];
+                for ch in 0..3 {
+                    p[ch] += (tone * a - p[ch]) * m;
+                }
+            }
+        }
+    }
 }
 
 fn chroma_key(img: &mut Img, key: [f32; 4], tol: f32, soft: f32, spill: f32) {

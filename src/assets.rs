@@ -6,6 +6,11 @@ use std::sync::OnceLock;
 
 pub const APP_ICON: &[u8] = include_bytes!("../assets/motionsmith-timeline-app-icon.svg");
 pub const APP_ICON_SMALL: &[u8] = include_bytes!("../assets/motionsmith-timeline-app-icon-small.svg");
+/// Icon for `.msproj` project files.
+pub const FILE_ICON: &[u8] = include_bytes!("../assets/motionsmith-file-icon.svg");
+pub const FILE_ICON_SMALL: &[u8] = include_bytes!("../assets/motionsmith-file-icon-small.svg");
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const FILE_ICON_ICO: &[u8] = include_bytes!("../assets/motionsmith-file-icon.ico");
 pub const LOGO_ON_DARK: &[u8] = include_bytes!("../assets/motionsmith-timeline-logo-on-dark.svg");
 pub const WATERMARK_DARK_UI: &[u8] = include_bytes!("../assets/motionsmith-watermark-dark-ui.svg");
 
@@ -68,7 +73,17 @@ pub fn unpremultiply(rgba: &mut [u8]) {
 
 /// The app icon as straight-alpha RGBA (square).
 pub fn app_icon_rgba(size: u32) -> Vec<u8> {
-    let src = if size <= 64 { APP_ICON_SMALL } else { APP_ICON };
+    icon_rgba(APP_ICON, APP_ICON_SMALL, size)
+}
+
+/// The project-file icon as straight-alpha RGBA (square).
+pub fn file_icon_rgba(size: u32) -> Vec<u8> {
+    icon_rgba(FILE_ICON, FILE_ICON_SMALL, size)
+}
+
+/// Rasterise a square icon, using the simplified SVG for small sizes.
+fn icon_rgba(big: &[u8], small: &[u8], size: u32) -> Vec<u8> {
+    let src = if size <= 64 { small } else { big };
     match rasterize(src, size, size, false) {
         Some((w, h, mut px)) if w == size && h == size => {
             unpremultiply(&mut px);

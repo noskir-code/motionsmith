@@ -51,6 +51,8 @@ pub enum Action {
     ZoomFit,
     AddVideoTrack,
     AddAudioTrack,
+    RecordAudio,
+    CacheTimeline,
     // file
     NewProject,
     OpenProject,
@@ -66,7 +68,9 @@ pub enum Action {
     ToggleLibrary,
     ToggleInspector,
     ToggleSafeAreas,
+    ToggleFpsMeter,
     Fullscreen,
+    CommandPalette,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,15 +98,15 @@ impl Category {
 }
 
 impl Action {
-    pub const ALL: [Action; 56] = {
+    pub const ALL: [Action; 60] = {
         use Action::*;
         [
             PlayPause, Stop, PlayFaster, BackOneSecondStop, ToggleLoop, PrevFrame, NextFrame, BackSecond, ForwardSecond, PrevEdit, NextEdit,
             GoStart, GoEnd, Undo, Redo, Cut, Copy, Paste, Duplicate, Delete, RippleDelete, Split, SelectAll, Deselect, SelectAtPlayhead,
             DeleteAtPlayhead, TrackUp, TrackDown, AddTitle, SpeedDialog, ToggleClipEnabled, AddMarker, SetIn, SetOut, ClearInOut,
-            ToggleSnap, ToggleRipple, ZoomIn, ZoomOut, ZoomFit, AddVideoTrack, AddAudioTrack, NewProject, OpenProject, Save, SaveAs,
+            ToggleSnap, ToggleRipple, ZoomIn, ZoomOut, ZoomFit, AddVideoTrack, AddAudioTrack, RecordAudio, CacheTimeline, NewProject, OpenProject, Save, SaveAs,
             Import, Produce, Snapshot, Preferences, ProjectSettings, Launcher, ToggleLibrary, ToggleInspector, ToggleSafeAreas,
-            Fullscreen,
+            ToggleFpsMeter, Fullscreen, CommandPalette,
         ]
     };
 
@@ -155,6 +159,8 @@ impl Action {
             ZoomFit => "Zoom timeline to fit",
             AddVideoTrack => "Add video track",
             AddAudioTrack => "Add audio track",
+            RecordAudio => "Record audio (microphone) / stop",
+            CacheTimeline => "Render the timeline cache (In/Out or all)",
             NewProject => "New project",
             OpenProject => "Open project…",
             Save => "Save project",
@@ -168,7 +174,9 @@ impl Action {
             ToggleLibrary => "Show / hide library",
             ToggleInspector => "Show / hide properties",
             ToggleSafeAreas => "Show / hide safe-area guides",
+            ToggleFpsMeter => "Show / hide the playback FPS meter",
             Fullscreen => "Toggle fullscreen",
+            CommandPalette => "Find a command or tool…",
         }
     }
 
@@ -180,18 +188,18 @@ impl Action {
             Undo | Redo | Cut | Copy | Paste | Duplicate | Delete | RippleDelete | Split | SelectAll | Deselect | SelectAtPlayhead
             | DeleteAtPlayhead | TrackUp | TrackDown | AddTitle | SpeedDialog | ToggleClipEnabled => Category::Editing,
             AddMarker | SetIn | SetOut | ClearInOut | ToggleSnap | ToggleRipple | ZoomIn | ZoomOut | ZoomFit | AddVideoTrack
-            | AddAudioTrack => Category::Timeline,
+            | AddAudioTrack | RecordAudio | CacheTimeline => Category::Timeline,
             NewProject | OpenProject | Save | SaveAs | Import | Produce | Snapshot | Preferences | ProjectSettings | Launcher => {
                 Category::File
             }
-            ToggleLibrary | ToggleInspector | ToggleSafeAreas | Fullscreen => Category::View,
+            ToggleLibrary | ToggleInspector | ToggleSafeAreas | ToggleFpsMeter | Fullscreen | CommandPalette => Category::View,
         }
     }
 
     /// Works even while a text field has keyboard focus.
     pub fn global(self) -> bool {
         use Action::*;
-        matches!(self, Save | SaveAs | OpenProject | Import | Produce | Preferences | NewProject | Fullscreen)
+        matches!(self, Save | SaveAs | OpenProject | Import | Produce | Preferences | NewProject | Fullscreen | CommandPalette)
     }
 
     pub fn defaults(self) -> &'static [&'static str] {
@@ -239,6 +247,8 @@ impl Action {
             ZoomFit => &["Backslash"],
             AddVideoTrack => &[],
             AddAudioTrack => &[],
+            RecordAudio => &["Alt+R"],
+            CacheTimeline => &["Ctrl+Enter"],
             NewProject => &["Ctrl+N"],
             OpenProject => &["Ctrl+O"],
             Save => &["Ctrl+S"],
@@ -252,7 +262,9 @@ impl Action {
             ToggleLibrary => &["F2"],
             ToggleInspector => &["F3"],
             ToggleSafeAreas => &[],
+            ToggleFpsMeter => &["Ctrl+Shift+F"],
             Fullscreen => &["F11"],
+            CommandPalette => &["F1", "Ctrl+P"],
         }
     }
 }

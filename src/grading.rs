@@ -1,42 +1,13 @@
-//! Resolve-style colour grading: primaries wheels and 3D LUTs (.cube).
+//! Resolve-style colour grading: 3D LUTs (.cube) and the LUT Creator grade.
+//! (The primaries wheels are a per-pixel operation: see `pixelops.rs`.)
 
-use crate::img::{Img, luma};
+use crate::img::luma;
 use parking_lot::Mutex;
-use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-/// Lift / gamma / gain / offset, contrast around a pivot, saturation.
-/// `v` holds the 18 ColorWheels parameters in declaration order.
-pub fn apply_wheels(v: &[f32], img: &mut Img) {
-    if v.len() < 18 {
-        return;
-    }
-    let lift = [v[0] + v[3], v[1] + v[3], v[2] + v[3]];
-    let gamma = [v[4] + v[7], v[5] + v[7], v[6] + v[7]];
-    let gain = [1.0 + v[8] + v[11], 1.0 + v[9] + v[11], 1.0 + v[10] + v[11]];
-    let offset = [v[12], v[13], v[14]];
-    let (contrast, pivot, sat) = (v[15], v[16], v[17]);
-    let exps = gamma.map(|g| 2f32.powf(-g * 2.0));
-    img.map_straight(|c, _, _| {
-        for i in 0..3 {
-            let mut x = c[i] + offset[i];
-            x = x * (1.0 - lift[i]) + lift[i];
-            x *= gain[i];
-            x = x.max(0.0).powf(exps[i]);
-            x = (x - pivot) * contrast + pivot;
-            c[i] = x;
-        }
-        if (sat - 1.0).abs() > 1e-4 {
-            let l = luma(c);
-            for x in c.iter_mut() {
-                *x = l + (*x - l) * sat;
-            }
-        }
-    });
-}
-
+#[derive(Debug)]
 pub struct Lut3d {
     pub size: usize,
     /// r fastest, then g, then b.
@@ -140,23 +111,6 @@ pub fn load_lut(path: &Path) -> Result<Arc<Lut3d>, String> {
     r
 }
 
-pub fn apply_lut(path: Option<&Path>, amount: f32, img: &mut Img) {
-    let Some(path) = path else { return };
-    let Ok(lut) = load_lut(path) else { return };
-    let amount = amount.clamp(0.0, 1.0);
-    img.px.par_iter_mut().for_each(|p| {
-        let a = p[3];
-        if a <= 1e-6 {
-            return;
-        }
-        let c = [p[0] / a, p[1] / a, p[2] / a];
-        let o = lut.lookup(c);
-        for i in 0..3 {
-            p[i] = (c[i] + (o[i] - c[i]) * amount).clamp(0.0, 1.0) * a;
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,12 +132,14 @@ mod tests {
 
     #[test]
     fn neutral_wheels_do_nothing() {
-        let mut img = Img::filled(4, 4, [0.3, 0.6, 0.2, 1.0]);
+        let mut img = crate::img::Img::filled(4, 4, [0.3, 0.6, 0.2, 1.0]);
         let mut v = vec![0.0; 18];
         v[15] = 1.0;
         v[16] = 0.435;
         v[17] = 1.0;
-        apply_wheels(&v, &mut img);
+        let e = crate::effects::Effect::new(crate::effects::EffectKind::ColorWheels);
+        let op = crate::pixelops::PixelOp::new(&e, &v).unwrap();
+        img.map_straight(|p, _, _| op.apply(p));
         let p = img.px[0];
         assert!((p[0] - 0.3).abs() < 1e-4 && (p[1] - 0.6).abs() < 1e-4);
     }
@@ -348,7 +304,7 @@ impl LutGrade {
     pub fn to_cube(&self, size: usize, title: &str) -> String {
         let size = size.clamp(2, 129);
         let mut s = String::with_capacity(size * size * size * 28 + 128);
-        s.push_str(&format!("TITLE \"{}\"\n# Created with MotionSmith LUT Creator\nLUT_3D_SIZE {size}\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n", title.replace('"', "'")));
+        s.push_str(&format!("TITLE \"{}\"\n# Created with Motionsmith LUT Creator\nLUT_3D_SIZE {size}\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n", title.replace('"', "'")));
         let n = (size - 1) as f32;
         for b in 0..size {
             for g in 0..size {

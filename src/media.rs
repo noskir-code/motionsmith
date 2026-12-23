@@ -193,6 +193,12 @@ fn layout_of(fmt: Pixel) -> Option<(Layout, bool)> {
     })
 }
 
+/// The matrix assumed for a picture of this height without colour tags:
+/// BT.709 for HD, BT.601 below.
+pub fn guessed_space(height: u32) -> ff::util::color::Space {
+    if height >= 720 { ff::util::color::Space::BT709 } else { ff::util::color::Space::BT470BG }
+}
+
 /// YCbCr → RGB matrix coefficients (Kr, Kb).
 fn matrix(space: ff::util::color::Space, height: u32) -> (f32, f32) {
     use ff::util::color::Space;
@@ -202,11 +208,7 @@ fn matrix(space: ff::util::color::Space, height: u32) -> (f32, f32) {
         Space::BT470BG | Space::SMPTE170M | Space::FCC => (0.299, 0.114),
         Space::SMPTE240M => (0.212, 0.087),
         _ => {
-            if height >= 720 {
-                (0.2126, 0.0722)
-            } else {
-                (0.299, 0.114)
-            }
+            if guessed_space(height) == Space::BT709 { (0.2126, 0.0722) } else { (0.299, 0.114) }
         }
     }
 }
@@ -214,6 +216,75 @@ fn matrix(space: ff::util::color::Space, height: u32) -> (f32, f32) {
 #[inline]
 fn rd16(d: &[u8], i: usize) -> u32 {
     u16::from_le_bytes([d[i], d[i + 1]]) as u32
+}
+
+/// A decoded frame kept as its YUV planes, to be converted to RGB on the
+/// GPU (same formula as [`convert_frame`], same decimation by `step`).
+#[derive(Debug)]
+pub struct YuvFrame {
+    /// Output size (after decimating by `step`).
+    pub w: usize,
+    pub h: usize,
+    pub step: usize,
+    pub kind: YuvKind,
+    pub planes: Vec<YuvPlane>,
+    /// Full (JPEG) range instead of TV range.
+    pub full: bool,
+    /// Matrix coefficients.
+    pub kr: f32,
+    pub kb: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum YuvKind {
+    /// Y, U, V planes; chroma subsampling shifts; 8-bit or 16-bit little-endian samples.
+    Planar { ssx: u32, ssy: u32, depth: u32 },
+    /// Y plane + interleaved UV (NV12 / NV21; P010 when `depth16`).
+    Semi { vu: bool, depth16: bool },
+}
+
+/// One plane, rows packed tightly.
+#[derive(Debug)]
+pub struct YuvPlane {
+    pub data: Vec<u8>,
+    /// Texels a row, and rows.
+    pub width: usize,
+    pub rows: usize,
+    /// Bytes a texel (1, 2 or 4).
+    pub texel: usize,
+}
+
+/// The YUV planes of a frame, if its format has a GPU conversion.
+pub fn yuv_frame(f: &frame::Video, step: usize) -> Option<YuvFrame> {
+    let (w, h) = (f.width() as usize, f.height() as usize);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (layout, forced_full) = layout_of(f.format())?;
+    let step = step.max(1);
+    let plane = |i: usize, width: usize, rows: usize, texel: usize| -> YuvPlane {
+        let (d, stride) = (f.data(i), f.stride(i));
+        let row = width * texel;
+        let mut data = Vec::with_capacity(row * rows);
+        for y in 0..rows {
+            data.extend_from_slice(&d[y * stride..y * stride + row]);
+        }
+        YuvPlane { data, width, rows, texel }
+    };
+    let (kind, planes) = match layout {
+        Layout::Planar { ssx, ssy, depth, alpha: false } => {
+            let t = if depth > 8 { 2 } else { 1 };
+            let (cw, ch) = (w.div_ceil(1 << ssx), h.div_ceil(1 << ssy));
+            (YuvKind::Planar { ssx, ssy, depth }, vec![plane(0, w, h, t), plane(1, cw, ch, t), plane(2, cw, ch, t)])
+        }
+        Layout::Semi { vu, depth16 } => {
+            let t = if depth16 { 2 } else { 1 };
+            (YuvKind::Semi { vu, depth16 }, vec![plane(0, w, h, t), plane(1, w.div_ceil(2), h.div_ceil(2), t * 2)])
+        }
+        _ => return None,
+    };
+    let (kr, kb) = matrix(f.color_space(), h as u32);
+    Some(YuvFrame { w: w.div_ceil(step), h: h.div_ceil(step), step, kind, planes, full: forced_full || f.color_range() == ff::util::color::Range::JPEG, kr, kb })
 }
 
 /// Convert a decoded frame to an image, decimating by `step` (1 = full res).
@@ -505,12 +576,27 @@ pub struct VideoDecoder {
     pending: VecDeque<(f64, frame::Video)>,
     last: Option<(f64, frame::Video)>,
     cache: Option<(f64, usize, Arc<Img>)>,
+    /// The last frame handed over as YUV planes.
+    yuv_cache: Option<(f64, usize, Arc<YuvFrame>)>,
     eof_sent: bool,
     still: bool,
+    path: PathBuf,
+    /// GPU decoding in use (frames are downloaded before conversion).
+    pub gpu: Option<&'static str>,
+    /// Last requested time, to resume after falling back to software.
+    want: f64,
+    /// The GPU setting when this decoder was opened (reopen when it changes).
+    gpu_setting: bool,
+    /// Colour matrix for frames without one (a proxy reads like its original).
+    pub matrix_hint: Option<ff::util::color::Space>,
 }
 
 impl VideoDecoder {
     pub fn open(path: &Path, still: bool) -> Result<Self> {
+        Self::open_with(path, still, !still)
+    }
+
+    fn open_with(path: &Path, still: bool, allow_gpu: bool) -> Result<Self> {
         let input = ff::format::input(path)?;
         let s = input
             .streams()
@@ -523,12 +609,18 @@ impl VideoDecoder {
         let r = s.avg_frame_rate();
         let fps = if r.numerator() > 0 && r.denominator() > 0 { f64::from(r) } else { 30.0 };
         let mut ctx = ff::codec::context::Context::from_parameters(s.parameters())?;
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
-        ctx.set_threading(ff::codec::threading::Config {
-            kind: ff::codec::threading::Type::Frame,
-            count: threads,
-            ..Default::default()
-        });
+        let threads = crate::cpu::threads().min(8);
+        let gpu = if allow_gpu { crate::hwaccel::attach(&mut ctx) } else { None };
+        // stills are one frame: frame threading only adds latency there (and
+        // the MJPEG decoder then returns no frame for a single JPEG). The GPU
+        // does the work for hardware decoding.
+        if !still && gpu.is_none() {
+            ctx.set_threading(ff::codec::threading::Config {
+                kind: ff::codec::threading::Type::Frame,
+                count: threads,
+                ..Default::default()
+            });
+        }
         let dec = ctx.decoder().video()?;
         Ok(Self {
             input,
@@ -540,9 +632,32 @@ impl VideoDecoder {
             pending: VecDeque::new(),
             last: None,
             cache: None,
+            yuv_cache: None,
             eof_sent: false,
             still,
+            path: path.to_path_buf(),
+            gpu,
+            want: 0.0,
+            gpu_setting: crate::hwaccel::decode_enabled(),
+            matrix_hint: None,
         })
+    }
+
+    /// The GPU couldn't hand over a frame: reopen in software and go back
+    /// to where we were.
+    fn fall_back_to_software(&mut self) -> bool {
+        eprintln!("GPU decoding failed for {}, using the CPU", self.path.display());
+        match Self::open_with(&self.path.clone(), self.still, false) {
+            Ok(d) => {
+                let (want, hint) = (self.want, self.matrix_hint);
+                *self = d;
+                self.want = want;
+                self.matrix_hint = hint;
+                self.seek(want);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     fn seek(&mut self, t: f64) {
@@ -563,6 +678,23 @@ impl VideoDecoder {
             let mut f = frame::Video::empty();
             match self.dec.receive_frame(&mut f) {
                 Ok(()) => {
+                    if self.gpu.is_some() {
+                        match crate::hwaccel::download(&f) {
+                            Ok(Some(sw)) => f = sw,
+                            Ok(None) => {}
+                            Err(()) => {
+                                if !self.fall_back_to_software() {
+                                    return false;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(space) = self.matrix_hint
+                        && f.color_space() == ff::util::color::Space::Unspecified
+                    {
+                        f.set_color_space(space);
+                    }
                     let pts = f.timestamp().or(f.pts());
                     let sec = match pts {
                         Some(p) => p as f64 * self.tb - self.start,
@@ -611,30 +743,68 @@ impl VideoDecoder {
 
     /// Get the frame displayed at source time `t`, decimated by `step`.
     pub fn frame_at(&mut self, t: f64, step: usize) -> Option<Arc<Img>> {
-        let fd = 1.0 / self.fps;
+        self.want = t;
         if self.still {
             if let Some((_, s, img)) = &self.cache
                 && *s == step {
                     return Some(img.clone());
                 }
             if self.last.is_none() {
-                self.seek(0.0);
-                if self.decode_one() {
-                    self.last = self.pending.pop_front();
+                // a fresh input is already at the start; seeking some image
+                // demuxers (JPEG pipes) to 0 jumps to the end instead
+                if !self.decode_one() {
+                    self.seek(0.0);
+                    self.decode_one();
                 }
+                self.last = self.pending.pop_front();
             }
             let img = Arc::new(convert_frame(&self.last.as_ref()?.1, step)?);
             self.cache = Some((0.0, step, img.clone()));
             return Some(img);
         }
 
-        if let Some((p, s, img)) = &self.cache {
-            let next = self.pending.front().map(|f| f.0).unwrap_or(p + fd);
-            if *s == step && t >= p - 1e-6 && t < next.max(p + 1e-4) - 1e-6 {
-                return Some(img.clone());
-            }
+        if let Some((p, s, img)) = &self.cache
+            && *s == step
+            && self.shows(*p, t)
+        {
+            return Some(img.clone());
         }
+        let Some((pts, fr)) = self.advance(t) else {
+            return self.cache.as_ref().map(|c| c.2.clone());
+        };
+        let img = Arc::new(convert_frame(fr, step)?);
+        self.cache = Some((pts, step, img.clone()));
+        Some(img)
+    }
 
+    /// The frame shown at source time `t` as YUV planes, for conversion on
+    /// the GPU (`None` for stills and formats without a GPU conversion).
+    pub fn yuv_at(&mut self, t: f64, step: usize) -> Option<Arc<YuvFrame>> {
+        if self.still {
+            return None;
+        }
+        self.want = t;
+        if let Some((p, s, f)) = &self.yuv_cache
+            && *s == step
+            && self.shows(*p, t)
+        {
+            return Some(f.clone());
+        }
+        let (pts, fr) = self.advance(t)?;
+        let f = Arc::new(yuv_frame(fr, step)?);
+        self.yuv_cache = Some((pts, step, f.clone()));
+        Some(f)
+    }
+
+    /// Is the frame at `pts` still the one shown at `t`?
+    fn shows(&self, pts: f64, t: f64) -> bool {
+        let next = self.pending.front().map(|f| f.0).unwrap_or(pts + 1.0 / self.fps);
+        t >= pts - 1e-6 && t < next.max(pts + 1e-4) - 1e-6
+    }
+
+    /// Decode up to the frame shown at `t`: its time and the frame.
+    fn advance(&mut self, t: f64) -> Option<(f64, &frame::Video)> {
+        let fd = 1.0 / self.fps;
         let need_seek = match &self.last {
             None => self.pending.is_empty() || self.pending.front().map(|f| t < f.0 - fd).unwrap_or(true),
             Some((p, _)) => t < p - 1e-6 || t > p + 2.5,
@@ -653,21 +823,22 @@ impl VideoDecoder {
                 break;
             }
         }
-        let (pts, fr) = match (&self.last, self.pending.front()) {
-            (Some(l), _) => (l.0, &l.1),
-            (None, Some(p)) => (p.0, &p.1),
-            _ => return self.cache.as_ref().map(|c| c.2.clone()),
-        };
-        let img = Arc::new(convert_frame(fr, step)?);
-        self.cache = Some((pts, step, img.clone()));
-        Some(img)
+        match (&self.last, self.pending.front()) {
+            (Some(l), _) => Some((l.0, &l.1)),
+            (None, Some(p)) => Some((p.0, &p.1)),
+            _ => None,
+        }
     }
 }
 
 /// Pool of decoders keyed by clip id (so two clips from the same file can
 /// play simultaneously, e.g. during a transition).
 pub struct DecoderPool {
-    decoders: HashMap<Id, (VideoDecoder, u64)>,
+    /// Decoder, last use, and the file it reads (original or proxy).
+    decoders: HashMap<Id, (VideoDecoder, u64, PathBuf)>,
+    /// Decode proxies instead of the originals when they are on (editing
+    /// previews only; exports leave this off).
+    pub use_proxies: bool,
     failed: HashMap<Id, PathBuf>,
     /// Rasterised vector images (SVG), keyed by media id.
     stills: HashMap<Id, Arc<Img>>,
@@ -682,7 +853,7 @@ impl Default for DecoderPool {
 
 impl DecoderPool {
     pub fn new() -> Self {
-        Self { decoders: HashMap::new(), failed: HashMap::new(), stills: HashMap::new(), tick: 0 }
+        Self { decoders: HashMap::new(), use_proxies: false, failed: HashMap::new(), stills: HashMap::new(), tick: 0 }
     }
 
     pub fn frame(&mut self, key: Id, media: &MediaItem, t: f64, step: usize) -> Option<Arc<Img>> {
@@ -707,28 +878,65 @@ impl DecoderPool {
                 }
             };
         }
+        let (dec, step, t) = self.decoder(key, media, t, step)?;
+        dec.frame_at(t, step)
+    }
+
+    /// The frame as YUV planes for the GPU (`None`: use [`Self::frame`]).
+    pub fn frame_yuv(&mut self, key: Id, media: &MediaItem, t: f64, step: usize) -> Option<Arc<YuvFrame>> {
+        if media.kind != MediaKind::Video || crate::assets::is_svg(&media.path) || self.failed.get(&key) == Some(&media.path) {
+            return None;
+        }
+        self.tick += 1;
+        let (dec, step, t) = self.decoder(key, media, t, step)?;
+        dec.yuv_at(t, step)
+    }
+
+    /// The clip's decoder (of the proxy when proxies are on), its
+    /// decimation step and the clamped time.
+    fn decoder(&mut self, key: Id, media: &MediaItem, t: f64, step: usize) -> Option<(&mut VideoDecoder, usize, f64)> {
+        // proxy: smaller file, so fewer pixels to skip for the same detail
+        let proxy = if self.use_proxies && media.kind == MediaKind::Video { crate::proxy::for_playback(&media.path) } else { None };
+        let (path, step) = match &proxy {
+            Some(p) => {
+                let want = media.width.max(1) as f64 / step.max(1) as f64;
+                (p.path.clone(), ((p.width as f64 / want).floor() as usize).clamp(1, 8))
+            }
+            None => (media.path.clone(), step),
+        };
+        let gpu_now = crate::hwaccel::decode_enabled();
+        if self.decoders.get(&key).map(|e| e.2 != path || (e.0.gpu_setting != gpu_now && !e.0.still)).unwrap_or(false) {
+            self.decoders.remove(&key);
+        }
         let entry = match self.decoders.entry(key) {
             std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-            std::collections::hash_map::Entry::Vacant(v) => {
-                match VideoDecoder::open(&media.path, media.kind == MediaKind::Image) {
-                    Ok(d) => v.insert((d, 0)),
-                    Err(e) => {
-                        eprintln!("decoder open failed for {}: {e}", media.path.display());
-                        self.failed.insert(key, media.path.clone());
-                        return None;
+            std::collections::hash_map::Entry::Vacant(v) => match VideoDecoder::open(&path, media.kind == MediaKind::Image) {
+                Ok(mut d) => {
+                    // an untagged proxy is smaller than its original: decode it
+                    // with the matrix the original gets, not the SD guess
+                    if proxy.is_some() {
+                        d.matrix_hint = Some(guessed_space(media.height));
                     }
+                    v.insert((d, 0, path.clone()))
                 }
-            }
+                Err(e) => {
+                    eprintln!("decoder open failed for {}: {e}", path.display());
+                    if proxy.is_none() {
+                        self.failed.insert(key, media.path.clone());
+                    }
+                    return None;
+                }
+            },
         };
         entry.1 = self.tick;
         let max_t = (media.duration - 1.0 / media.fps.max(1.0)).max(0.0);
-        entry.0.frame_at(t.clamp(0.0, max_t), step)
+        Some((&mut entry.0, step, t.clamp(0.0, max_t)))
     }
 
     /// Drop decoders not used in the last `age` requests.
     pub fn gc(&mut self, age: u64) {
         let tick = self.tick;
-        self.decoders.retain(|_, (_, last)| tick - *last < age);
+        self.decoders.retain(|_, (_, last, _)| tick - *last < age);
     }
 
 }
@@ -785,7 +993,19 @@ fn read_samples(f: &frame::Audio, ch: usize, out: &mut Vec<f32>) {
         S::None => return,
     };
     let (data, idx_of): (&[u8], Box<dyn Fn(usize) -> usize>) = if planar {
-        (f.data(ch), Box::new(move |i| i * bytes))
+        // `frame.data(ch)` sizes plane `ch` by linesize[ch], but FFmpeg only
+        // sets linesize[0] for audio (all planes share it), so planes after the
+        // first came back empty and stereo played on the left only.
+        if ch >= chans.max(1) {
+            return;
+        }
+        let plane = unsafe {
+            let raw = f.as_ptr();
+            let ptrs = (*raw).extended_data;
+            let p = if ptrs.is_null() { std::ptr::null() } else { *ptrs.add(ch) };
+            if p.is_null() { &[][..] } else { std::slice::from_raw_parts(p as *const u8, n * bytes) }
+        };
+        (plane, Box::new(move |i| i * bytes))
     } else {
         (f.data(0), Box::new(move |i| (i * chans + ch) * bytes))
     };
@@ -812,6 +1032,11 @@ fn read_samples(f: &frame::Audio, ch: usize, out: &mut Vec<f32>) {
 
 /// Decode the whole audio track of a file to stereo f32 at `out_rate`.
 pub fn decode_audio(path: &Path, out_rate: u32) -> Result<AudioBuffer> {
+    decode_audio_part(path, out_rate, None)
+}
+
+/// Decode at most the first `max_secs` seconds (previews of long files).
+pub fn decode_audio_part(path: &Path, out_rate: u32, max_secs: Option<f64>) -> Result<AudioBuffer> {
     let mut ictx = ff::format::input(path)?;
     let s = ictx.streams().best(ff::media::Type::Audio).ok_or_else(|| anyhow!("no audio"))?;
     let idx = s.index();
@@ -876,6 +1101,10 @@ pub fn decode_audio(path: &Path, out_rate: u32) -> Result<AudioBuffer> {
         while dec.receive_frame(&mut fr).is_ok() {
             handle(&fr, &mut left, &mut right, &mut rate);
         }
+        if let Some(m) = max_secs
+            && left.len() as f64 >= m * rate as f64 {
+                break;
+            }
     }
     let _ = dec.send_eof();
     while dec.receive_frame(&mut fr).is_ok() {
@@ -968,8 +1197,137 @@ pub fn make_thumbs(item: &MediaItem, count: usize, height: usize) -> Vec<Thumb> 
     out
 }
 
+/// The first frame of a video (or the picture), `height` pixels high.
+pub fn make_poster(item: &MediaItem, height: usize) -> Option<Thumb> {
+    if item.kind == MediaKind::Image || crate::assets::is_svg(&item.path) {
+        return make_thumbs(item, 1, height).into_iter().next();
+    }
+    let mut dec = VideoDecoder::open(&item.path, false).ok()?;
+    let th = height;
+    let tw = ((item.width as f64 / item.height.max(1) as f64) * th as f64).round().max(1.0) as usize;
+    let step = ((item.height as usize) / (th * 2)).max(1);
+    let img = dec.frame_at(0.0, step)?;
+    Some(Thumb { w: tw, h: th, rgba: Arc::new(img.resized(tw, th).to_rgba8()) })
+}
+
+/// Thumbnails and waveforms kept between sessions, in the cache folder
+/// (`media/`), named after the file's path, size and modification time, so
+/// an edited or replaced file is analysed again.
+pub mod analysis_cache {
+    use super::{MediaItem, Thumb};
+    use std::io::{Read, Write};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    const THUMBS_MAGIC: &[u8; 8] = b"MSTHUMB1";
+    const PEAKS_MAGIC: &[u8; 8] = b"MSPEAKS1";
+
+    pub fn dir() -> PathBuf {
+        crate::platform::cache_dir().join("media")
+    }
+
+    /// The file's key (none when it can't be read).
+    pub fn key(item: &MediaItem) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let meta = std::fs::metadata(&item.path).ok()?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        item.path.hash(&mut h);
+        meta.len().hash(&mut h);
+        meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().hash(&mut h);
+        (item.width, item.height).hash(&mut h);
+        item.duration.to_bits().hash(&mut h);
+        Some(h.finish())
+    }
+
+    fn path(key: u64, ext: &str) -> PathBuf {
+        dir().join(format!("{key:016x}.{ext}"))
+    }
+
+    /// Write `data` atomically (a half-written file is never read).
+    fn write(p: PathBuf, data: &[u8]) {
+        let Some(d) = p.parent() else { return };
+        if std::fs::create_dir_all(d).is_err() {
+            return;
+        }
+        let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::File::create(&tmp).and_then(|mut f| f.write_all(data)).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    fn u32_at(b: &[u8], o: &mut usize) -> Option<u32> {
+        let v = u32::from_le_bytes(b.get(*o..*o + 4)?.try_into().ok()?);
+        *o += 4;
+        Some(v)
+    }
+
+    fn put_thumb(out: &mut Vec<u8>, t: &Thumb) {
+        out.extend_from_slice(&(t.w as u32).to_le_bytes());
+        out.extend_from_slice(&(t.h as u32).to_le_bytes());
+        out.extend_from_slice(&t.rgba);
+    }
+
+    fn get_thumb(b: &[u8], o: &mut usize) -> Option<Thumb> {
+        let (w, h) = (u32_at(b, o)? as usize, u32_at(b, o)? as usize);
+        if w == 0 || h == 0 || w * h > 4096 * 4096 {
+            return None;
+        }
+        let px = b.get(*o..*o + w * h * 4)?.to_vec();
+        *o += w * h * 4;
+        Some(Thumb { w, h, rgba: Arc::new(px) })
+    }
+
+    fn read(p: PathBuf, magic: &[u8; 8]) -> Option<Vec<u8>> {
+        let mut b = Vec::new();
+        std::fs::File::open(p).ok()?.read_to_end(&mut b).ok()?;
+        (b.get(..8)? == magic).then_some(b)
+    }
+
+    pub fn save_thumbs(key: u64, poster: &Thumb, thumbs: &[Thumb]) {
+        let mut out = THUMBS_MAGIC.to_vec();
+        put_thumb(&mut out, poster);
+        out.extend_from_slice(&(thumbs.len() as u32).to_le_bytes());
+        for t in thumbs {
+            put_thumb(&mut out, t);
+        }
+        write(path(key, "msthumbs"), &out);
+    }
+
+    pub fn load_thumbs(key: u64) -> Option<(Thumb, Vec<Thumb>)> {
+        let b = read(path(key, "msthumbs"), THUMBS_MAGIC)?;
+        let mut o = 8;
+        let poster = get_thumb(&b, &mut o)?;
+        let n = u32_at(&b, &mut o)? as usize;
+        let thumbs = (0..n.min(1000)).map(|_| get_thumb(&b, &mut o)).collect::<Option<Vec<_>>>()?;
+        (!thumbs.is_empty()).then_some((poster, thumbs))
+    }
+
+    pub fn save_peaks(key: u64, peaks: &[[f32; 2]]) {
+        let mut out = PEAKS_MAGIC.to_vec();
+        out.extend_from_slice(&(peaks.len() as u32).to_le_bytes());
+        for p in peaks {
+            out.extend_from_slice(&p[0].to_le_bytes());
+            out.extend_from_slice(&p[1].to_le_bytes());
+        }
+        write(path(key, "mspeaks"), &out);
+    }
+
+    pub fn load_peaks(key: u64) -> Option<Vec<[f32; 2]>> {
+        let b = read(path(key, "mspeaks"), PEAKS_MAGIC)?;
+        let mut o = 8;
+        let n = u32_at(&b, &mut o)? as usize;
+        let body = b.get(o..o + n * 8)?;
+        Some(body.as_chunks::<8>().0.iter().map(|c| [f32::from_le_bytes([c[0], c[1], c[2], c[3]]), f32::from_le_bytes([c[4], c[5], c[6], c[7]])]).collect())
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct MediaData {
+    /// The first frame (shown on the library tile as soon as it is decoded).
+    pub poster: Option<Thumb>,
+    /// The filmstrip along the clip.
     pub thumbs: Vec<Thumb>,
     pub peaks: Option<Arc<Vec<[f32; 2]>>>,
     pub audio: Option<Arc<AudioBuffer>>,
@@ -991,7 +1349,16 @@ impl MediaStore {
         self.map.read().iter().filter_map(|(k, v)| v.audio.clone().map(|a| (*k, a))).collect()
     }
 
+    fn update(&self, id: Id, f: impl FnOnce(&mut MediaData), cb: &(impl Fn() + ?Sized)) {
+        f(self.map.write().entry(id).or_default());
+        self.version.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        cb();
+    }
+
     /// Analyse a media item in the background: thumbnails then audio.
+    /// Thumbnails and the waveform are kept on disk (see `analysis_cache`),
+    /// so a project opens with them at once; otherwise the first frame comes
+    /// first, then the filmstrip.
     pub fn analyse(self: &Arc<Self>, item: MediaItem, rate: u32, on_update: impl Fn() + Send + Sync + 'static) {
         {
             let mut m = self.map.write();
@@ -1001,39 +1368,61 @@ impl MediaStore {
         }
         let store = self.clone();
         let on_update = Arc::new(on_update);
+        let key = analysis_cache::key(&item);
         if item.has_video {
             let store = store.clone();
             let item = item.clone();
             let cb = on_update.clone();
             std::thread::spawn(move || {
+                if let Some((poster, thumbs)) = key.and_then(analysis_cache::load_thumbs) {
+                    store.update(item.id, |e| (e.poster, e.thumbs, e.thumbs_loading) = (Some(poster), thumbs, false), &*cb);
+                    return;
+                }
+                let poster = make_poster(&item, 72);
+                if poster.is_some() {
+                    store.update(item.id, |e| e.poster = poster.clone(), &*cb);
+                }
                 let n = ((item.duration / 2.0).ceil() as usize).clamp(1, 48);
                 let thumbs = make_thumbs(&item, n, 72);
-                let mut m = store.map.write();
-                let e = m.entry(item.id).or_default();
-                e.thumbs = thumbs;
-                e.thumbs_loading = false;
-                drop(m);
-                store.version.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                cb();
+                let poster = poster.or_else(|| thumbs.first().cloned());
+                if let (Some(k), Some(p)) = (key, &poster)
+                    && !thumbs.is_empty()
+                {
+                    analysis_cache::save_thumbs(k, p, &thumbs);
+                }
+                store.update(item.id, |e| (e.poster, e.thumbs, e.thumbs_loading) = (poster, thumbs, false), &*cb);
             });
         }
         if item.has_audio {
             let cb = on_update.clone();
             std::thread::spawn(move || {
-                let res = decode_audio(&item.path, rate);
-                let mut m = store.map.write();
-                let e = m.entry(item.id).or_default();
-                match res {
-                    Ok(buf) => {
-                        e.peaks = Some(Arc::new(compute_peaks(&buf)));
-                        e.audio = Some(Arc::new(buf));
-                    }
-                    Err(err) => e.error = Some(format!("audio: {err}")),
+                // the waveform from the last time, while the sound decodes
+                let cached = key.and_then(analysis_cache::load_peaks);
+                if let Some(pk) = &cached {
+                    let pk = Arc::new(pk.clone());
+                    store.update(item.id, |e| e.peaks = Some(pk), &*cb);
                 }
-                e.audio_loading = false;
-                drop(m);
-                store.version.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                cb();
+                let res = decode_audio(&item.path, rate);
+                store.update(
+                    item.id,
+                    |e| {
+                        match res {
+                            Ok(buf) => {
+                                if cached.is_none() {
+                                    let pk = compute_peaks(&buf);
+                                    if let Some(k) = key {
+                                        analysis_cache::save_peaks(k, &pk);
+                                    }
+                                    e.peaks = Some(Arc::new(pk));
+                                }
+                                e.audio = Some(Arc::new(buf));
+                            }
+                            Err(err) => e.error = Some(format!("audio: {err}")),
+                        }
+                        e.audio_loading = false;
+                    },
+                    &*cb,
+                );
             });
         }
     }
@@ -1043,6 +1432,38 @@ impl MediaStore {
 mod tests {
     use super::*;
 
+    #[test]
+    fn analysis_cache_round_trips() {
+        use analysis_cache::*;
+        let dir = std::env::temp_dir().join(format!("ms-acache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("clip.bin");
+        std::fs::write(&f, b"one").unwrap();
+        let item = MediaItem { id: 1, path: f.clone(), name: "clip".into(), kind: MediaKind::Video, duration: 2.0, width: 64, height: 36, fps: 25.0, has_video: true, has_audio: false, audio_rate: 0, audio_channels: 0, codec: String::new() };
+        let k = key(&item).unwrap();
+        let t = |w: usize, v: u8| Thumb { w, h: 2, rgba: Arc::new(vec![v; w * 2 * 4]) };
+        save_thumbs(k, &t(3, 7), &[t(3, 1), t(4, 2)]);
+        let (p, th) = load_thumbs(k).unwrap();
+        assert_eq!((p.w, p.h, p.rgba[0]), (3, 2, 7));
+        assert_eq!(th.iter().map(|x| (x.w, x.rgba[5])).collect::<Vec<_>>(), vec![(3, 1), (4, 2)]);
+        save_peaks(k, &[[-0.5, 0.25], [0.0, 1.0]]);
+        assert_eq!(load_peaks(k).unwrap(), vec![[-0.5, 0.25], [0.0, 1.0]]);
+        // a changed file gets a new key: analysed again
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&f, b"changed").unwrap();
+        assert_ne!(key(&item), Some(k));
+        // a damaged file is ignored, not trusted
+        let bad = dir_of(k);
+        std::fs::write(&bad, b"MSTHUMB1\x05").unwrap();
+        assert!(load_thumbs(k).is_none());
+        let _ = std::fs::remove_file(&bad);
+        let _ = std::fs::remove_file(bad.with_extension("mspeaks"));
+        let _ = std::fs::remove_dir_all(&dir);
+        fn dir_of(k: u64) -> std::path::PathBuf {
+            analysis_cache::dir().join(format!("{k:016x}.msthumbs"))
+        }
+    }
+
     /// Encodes frame N with luma 16+2N so the decoded brightness tells us which
     /// frame we got; checks forward decode, backward seeks and long jumps.
     #[test]
@@ -1051,7 +1472,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ms-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("count.mp4");
-        let ok = std::process::Command::new("ffmpeg")
+        let ok = crate::platform::ffmpeg()
             .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
             .arg("color=black:s=64x64:r=25:d=4,geq=lum='16+N*2':cb=128:cr=128")
             .args(["-c:v", "libx264", "-g", "12", "-bf", "2", "-pix_fmt", "yuv420p", "-qp", "0"])
@@ -1082,15 +1503,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// GPU decoding (when this computer has it) seeks to the same frames as
+    /// the CPU decoder and gives the same picture.
+    #[test]
+    fn gpu_decoder_is_frame_accurate() {
+        init();
+        let dir = std::env::temp_dir().join(format!("ms-gpu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("count.mp4");
+        // High profile 4:2:0 (lossless streams use a profile GPUs can't decode)
+        let ok = crate::platform::ffmpeg()
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=black:s=320x240:r=25:d=4,geq=lum='16+N*2':cb=128:cr=128")
+            .args(["-c:v", "libx264", "-g", "12", "-bf", "2", "-pix_fmt", "yuv420p", "-qp", "4"])
+            .arg(&path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            eprintln!("ffmpeg/libx264 unavailable; skipping");
+            return;
+        }
+        crate::hwaccel::set_decode(true);
+        let mut gpu = VideoDecoder::open(&path, false).unwrap();
+        crate::hwaccel::set_decode(false);
+        let mut cpu = VideoDecoder::open(&path, false).unwrap();
+        eprintln!("GPU decoder: {:?}", gpu.gpu);
+        assert!(cpu.gpu.is_none());
+        for &f in &[0i64, 1, 2, 3, 10, 11, 12, 30, 29, 5, 60, 99, 50, 51, 52, 13] {
+            let t = f as f64 / 25.0 + 0.004;
+            let (a, b) = (gpu.frame_at(t, 1).unwrap(), cpu.frame_at(t, 1).unwrap());
+            let y = |img: &Img| ((img.px[img.w * 120 + 160][1] * 219.0 + 16.0).round() - 16.0) / 2.0;
+            assert!((y(&b) - f as f32).abs() < 0.6, "cpu frame {f}: {}", y(&b));
+            assert!((y(&a) - f as f32).abs() < 0.6, "gpu frame {f}: {}", y(&a));
+            let diff = a.px.iter().zip(&b.px).map(|(p, q)| (p[0] - q[0]).abs().max((p[1] - q[1]).abs()).max((p[2] - q[2]).abs())).fold(0.0f32, f32::max);
+            assert!(diff < 0.02, "frame {f}: gpu and cpu pictures differ by {diff}");
+        }
+        if gpu.gpu.is_some() {
+            assert!(crate::hwaccel::DOWNLOADED.load(std::sync::atomic::Ordering::Relaxed) > 0, "no frame came from the GPU");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Formats without a fast path go through the descriptor-driven converter.
     #[test]
     fn exotic_pixel_formats_decode() {
         init();
         let dir = std::env::temp_dir().join(format!("ms-fmt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for (pix, ext, codec) in [("yuv420p12le", "mkv", "ffv1"), ("yuv411p", "mkv", "ffv1"), ("gbrp16le", "mkv", "ffv1"), ("rgb48le", "png", "png"), ("ya8", "png", "png"), ("yuva444p", "mkv", "ffv1")] {
+        for (pix, ext, codec) in [("yuvj420p", "jpg", "mjpeg"), ("yuv420p12le", "mkv", "ffv1"), ("yuv411p", "mkv", "ffv1"), ("gbrp16le", "mkv", "ffv1"), ("rgb48le", "png", "png"), ("ya8", "png", "png"), ("yuva444p", "mkv", "ffv1")] {
             let path = dir.join(format!("{pix}.{ext}"));
-            let ok = std::process::Command::new("ffmpeg")
+            let ok = crate::platform::ffmpeg()
                 .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0xFF8000:s=32x32:d=1", "-frames:v", "1", "-c:v", codec, "-pix_fmt", pix])
                 .arg(&path)
                 .status()
@@ -1109,6 +1572,45 @@ mod tests {
                 assert!(p[0] > 0.3 && (p[0] - p[2]).abs() < 0.02, "{pix}: {p:?}");
             } else {
                 assert!(p[0] > 0.9 && (p[1] - 0.5).abs() < 0.08 && p[2] < 0.08, "{pix}: {p:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod channel_tests {
+    /// Planar stereo (MP3/AAC decode to fltp) must keep its right channel.
+    #[test]
+    fn planar_stereo_keeps_both_channels() {
+        super::init();
+        let dir = std::env::temp_dir().join(format!("ms-chan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, codec) in [("st.m4a", "aac"), ("st.mp3", "libmp3lame"), ("st.wav", "pcm_s16le")] {
+            let path = dir.join(name);
+            // 440 Hz on the left, silence on the right... and the reverse in a second file
+            for (suffix, pan) in [("l", "c0=c0|c1=0*c0"), ("r", "c0=0*c0|c1=c0")] {
+                let p = path.with_file_name(format!("{suffix}-{name}"));
+                let ok = crate::platform::ffmpeg()
+                    .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=440:d=1", "-af"])
+                    .arg(format!("pan=stereo|{pan}"))
+                    .args(["-c:a", codec])
+                    .arg(&p)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !ok {
+                    eprintln!("skip {codec}");
+                    continue;
+                }
+                let b = super::decode_audio(&p, 48000).unwrap();
+                let (mut l, mut r) = (0f64, 0f64);
+                for s in b.data.chunks(2) {
+                    l += (s[0] as f64).powi(2);
+                    r += (s[1] as f64).powi(2);
+                }
+                let (loud, quiet) = if suffix == "l" { (l, r) } else { (r, l) };
+                assert!(loud > 100.0 && quiet < loud * 0.01, "{codec} {suffix}: L {l} R {r}");
             }
         }
         let _ = std::fs::remove_dir_all(dir);

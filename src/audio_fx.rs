@@ -22,6 +22,17 @@ pub enum AudioFxKind {
     Distortion,
     StereoWidth,
     Mono,
+    /// Phase-vocoder pitch shift (see pitch.rs).
+    PitchShift,
+    // ---- repair (see audio_repair.rs)
+    DeNoise,
+    DeReverb,
+    DeHum,
+    DeClick,
+    DeClip,
+    DeEss,
+    /// Xiph RNNoise neural voice denoiser (see rnnoise.rs).
+    RNNoise,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +56,7 @@ macro_rules! aps {
 }
 
 impl AudioFxKind {
-    pub const ALL: [AudioFxKind; 16] = [
+    pub const ALL: [AudioFxKind; 24] = [
         AudioFxKind::Gain,
         AudioFxKind::Equalizer,
         AudioFxKind::BassBoost,
@@ -62,7 +73,21 @@ impl AudioFxKind {
         AudioFxKind::Distortion,
         AudioFxKind::StereoWidth,
         AudioFxKind::Mono,
+        AudioFxKind::PitchShift,
+        AudioFxKind::DeNoise,
+        AudioFxKind::DeReverb,
+        AudioFxKind::DeHum,
+        AudioFxKind::DeClick,
+        AudioFxKind::DeClip,
+        AudioFxKind::DeEss,
+        AudioFxKind::RNNoise,
     ];
+
+    /// Dialogue repair tools (shown in their own group).
+    pub fn is_repair(self) -> bool {
+        use AudioFxKind::*;
+        matches!(self, DeNoise | DeReverb | DeHum | DeClick | DeClip | DeEss | RNNoise)
+    }
 
     pub fn label(self) -> &'static str {
         use AudioFxKind::*;
@@ -83,6 +108,14 @@ impl AudioFxKind {
             Distortion => "Distortion",
             StereoWidth => "Stereo Width",
             Mono => "Mono",
+            PitchShift => "Pitch Shift",
+            DeNoise => "Voice De-noise",
+            DeReverb => "De-reverb",
+            DeHum => "De-hum",
+            DeClick => "De-click",
+            DeClip => "De-clip",
+            DeEss => "De-esser",
+            RNNoise => "RNNoise (AI voice denoise)",
         }
     }
 
@@ -105,6 +138,14 @@ impl AudioFxKind {
             Distortion => "Saturation and grit.",
             StereoWidth => "Narrow or widen the stereo image.",
             Mono => "Sum both channels to mono.",
+            PitchShift => "Raise or lower the pitch without changing the speed: deeper or higher voices, retuned music, chipmunk or monster effects.",
+            DeNoise => "Adaptive spectral noise reduction: learns the background hiss, hum or room tone and removes it while keeping the voice.",
+            DeReverb => "Reduces room echo / reverb tail on dialogue.",
+            DeHum => "Removes mains hum (50 or 60 Hz) and its harmonics with narrow notch filters.",
+            DeClick => "Detects and repairs clicks, pops and crackle.",
+            DeClip => "Rebuilds peaks flattened by clipping (distorted, too-loud recordings).",
+            DeEss => "Tames harsh 's' and 'sh' sounds.",
+            RNNoise => "Xiph's RNNoise neural network: removes fans, traffic, keyboard and room noise from speech in real time. Its voice detector can also gate out everything between words. Works best on 48 kHz projects.",
         }
     }
 
@@ -146,6 +187,14 @@ impl AudioFxKind {
             Distortion => aps![ap("Drive", 0.0, 100.0, 40.0, " %"), ap("Mix", 0.0, 100.0, 100.0, " %")],
             StereoWidth => aps![ap("Width", 0.0, 200.0, 140.0, " %")],
             Mono => aps![],
+            PitchShift => aps![ap("Semitones", -24.0, 24.0, 0.0, " st"), ap("Fine", -100.0, 100.0, 0.0, " cents"), ap("Mix", 0.0, 100.0, 100.0, " %")],
+            DeNoise => aps![ap("Reduction", 0.0, 40.0, 14.0, " dB"), ap("Threshold", -6.0, 18.0, 6.0, " dB"), ap("Smoothing", 0.0, 95.0, 50.0, " %")],
+            DeReverb => aps![ap("Amount", 0.0, 100.0, 60.0, " %"), ap("Reverb time", 0.1, 4.0, 0.8, " s"), ap("Max reduction", 0.0, 30.0, 12.0, " dB")],
+            DeHum => aps![ap("Mains (0 = 50 Hz, 1 = 60 Hz)", 0.0, 1.0, 0.0, ""), ap("Harmonics", 1.0, 12.0, 5.0, ""), ap("Q (narrowness)", 5.0, 80.0, 30.0, "")],
+            DeClick => aps![ap("Sensitivity", 0.0, 100.0, 50.0, " %")],
+            DeClip => aps![ap("Clip level", -12.0, 0.0, -0.3, " dB"), ap("Output", -12.0, 0.0, -3.0, " dB")],
+            DeEss => aps![ap("Frequency", 3000.0, 10000.0, 6000.0, " Hz"), ap("Threshold", -60.0, 0.0, -30.0, " dB"), ap("Max reduction", 0.0, 24.0, 10.0, " dB")],
+            RNNoise => aps![ap("Mix", 0.0, 100.0, 100.0, " %"), ap("Voice gate (0 = off)", 0.0, 100.0, 0.0, " %"), ap("Gate depth", 0.0, 60.0, 30.0, " dB")],
         }
     }
 }
@@ -326,6 +375,8 @@ pub struct FxState {
     pos: usize,
     phase: f32,
     reverb: Option<Box<ReverbState>>,
+    repair: Option<Box<crate::audio_repair::RepairState>>,
+    pitch: Option<Box<crate::pitch::PitchShifter>>,
 }
 
 impl FxState {
@@ -344,6 +395,8 @@ impl FxState {
             pos: 0,
             phase: 0.0,
             reverb: if kind == AudioFxKind::Reverb { Some(Box::new(ReverbState::new(rate))) } else { None },
+            repair: if kind.is_repair() { Some(Box::new(crate::audio_repair::RepairState::new(kind))) } else { None },
+            pitch: (kind == AudioFxKind::PitchShift).then(|| Box::new(crate::pitch::PitchShifter::new())),
         }
     }
 
@@ -366,6 +419,13 @@ pub fn process(fx: &AudioFx, st: &mut FxState, rate: f32, buf: &mut [f32]) {
         return;
     }
     use AudioFxKind::*;
+    if fx.kind.is_repair() {
+        let p: Vec<f32> = (0..fx.kind.params().len()).map(|i| fx.p(i)).collect();
+        if let Some(r) = st.repair.as_mut() {
+            crate::audio_repair::process(fx.kind, &p, r, rate, buf);
+        }
+        return;
+    }
     match fx.kind {
         Gain => {
             let g = db(fx.p(0));
@@ -561,6 +621,13 @@ pub fn process(fx: &AudioFx, st: &mut FxState, rate: f32, buf: &mut [f32]) {
                 fr[1] = m;
             }
         }
+        PitchShift => {
+            let ratio = crate::pitch::ratio(fx.p(0) + fx.p(1) / 100.0);
+            if let Some(ps) = st.pitch.as_mut() {
+                ps.process(buf, ratio, fx.p(2) / 100.0);
+            }
+        }
+        DeNoise | DeReverb | DeHum | DeClick | DeClip | DeEss | RNNoise => {}
     }
 }
 

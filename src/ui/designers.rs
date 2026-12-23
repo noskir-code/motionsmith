@@ -97,6 +97,11 @@ pub fn particle_designer(ui: &mut egui::Ui, ps: &mut ParticleSystem, local: f64,
         drag(ui, "Lifetime", &mut ps.lifetime, 0.05..=30.0, 0.02, " s");
         slider_row(ui, "Life variation", &mut ps.lifetime_var, 0.0..=1.0, "");
     });
+    section(ui, "Path", ps.path.is_some(), |ui| {
+        if super::paths::particle_path(ui, ps) {
+            res.changed = true;
+        }
+    });
     section(ui, "Physics", true, |ui| {
         drag(ui, "Speed", &mut ps.speed, 0.0..=5000.0, 2.0, " px/s");
         slider_row(ui, "Speed variation", &mut ps.speed_var, 0.0..=1.0, "");
@@ -118,10 +123,51 @@ pub fn particle_designer(ui: &mut egui::Ui, ps: &mut ParticleSystem, local: f64,
                 }
             });
         });
+        if ps.shape == ParticleShape::Image {
+            ui.horizontal(|ui| {
+                ui.add_space(22.0);
+                ui.add_sized([96.0, 18.0], egui::Label::new("Picture"));
+                let name = ps.image.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "none".into());
+                let ok = ps.image.as_deref().map(|p| crate::particles::sprite(p).is_some()).unwrap_or(false);
+                ui.label(RichText::new(&name).color(if ok { ui.visuals().text_color() } else { theme::ORANGE }))
+                    .on_hover_text(ps.image.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
+                if ui.button("Choose…").on_hover_text("PNG, JPEG, WebP, GIF, BMP, TIFF or SVG — transparent PNG / SVG work best").clicked()
+                    && let Some(p) = rfd::FileDialog::new()
+                        .set_title("Particle picture")
+                        .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "svg", "svgz", "gif", "bmp", "tif", "tiff", "tga"])
+                        .pick_file()
+                {
+                    ps.image = Some(p);
+                    res.changed = true;
+                }
+            });
+            if ps.image.is_some() && !ps.image.as_deref().map(|p| crate::particles::sprite(p).is_some()).unwrap_or(false) {
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.label(RichText::new("⚠ Can't read this picture — showing dots instead").small().color(theme::ORANGE));
+                });
+            }
+            slider_row(ui, "Tint with colour", &mut ps.image_tint, 0.0..=1.0, "");
+        }
         drag(ui, "Size start", &mut ps.size_start, 0.0..=1000.0, 0.5, " px");
         drag(ui, "Size end", &mut ps.size_end, 0.0..=1000.0, 0.5, " px");
         slider_row(ui, "Size variation", &mut ps.size_var, 0.0..=1.0, "");
         color_row(ui, "Color start", &mut ps.color_start);
+        let mut mid = ps.color_mid.is_some();
+        ui.horizontal(|ui| {
+            ui.add_space(22.0);
+            if ui.checkbox(&mut mid, "Middle colour (3-colour gradient)").changed() {
+                ps.color_mid = if mid {
+                    let (a, b) = (ps.color_start, ps.color_end);
+                    Some([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0, (a[3] + b[3]) / 2.0])
+                } else {
+                    None
+                };
+            }
+        });
+        if let Some(m) = ps.color_mid.as_mut() {
+            color_row(ui, "Color middle", m);
+        }
         color_row(ui, "Color end", &mut ps.color_end);
         slider_row(ui, "Hue variation", &mut ps.hue_var, 0.0..=1.0, "");
         slider_row(ui, "Opacity", &mut ps.opacity, 0.0..=100.0, " %");
@@ -415,6 +461,21 @@ pub struct TransitionCreator {
     scrub: Option<f32>,
     tex: Option<TextureHandle>,
     samples: Option<(Img, Img)>,
+    /// Decoder for video-stinger previews.
+    renderer: Option<crate::render::Renderer>,
+}
+
+impl TransitionCreator {
+    /// Open the creator on a stinger design.
+    pub fn open_stinger(&mut self) {
+        self.open = true;
+        self.editing = None;
+        if let Some((n, d)) = crate::transitions::stinger_presets().into_iter().next() {
+            self.design = d;
+            self.name = n.replace("Stinger: ", "My Stinger ");
+        }
+        self.duration = 1.0;
+    }
 }
 
 impl Default for TransitionCreator {
@@ -429,6 +490,7 @@ impl Default for TransitionCreator {
             scrub: None,
             tex: None,
             samples: None,
+            renderer: None,
         }
     }
 }
@@ -484,6 +546,15 @@ pub fn transition_creator(app: &mut App, ctx: &egui::Context) {
                                 }
                             }
                         });
+                        ui.menu_button("Stingers…", |ui| {
+                            for (name, p) in crate::transitions::stinger_presets() {
+                                if ui.button(&name).clicked() {
+                                    *d = p;
+                                    tc.name = name.replace("Stinger: ", "My Stinger ");
+                                    ui.close();
+                                }
+                            }
+                        });
                         if ui.button("Reset").clicked() {
                             *d = CustomTransition::default();
                         }
@@ -498,28 +569,30 @@ pub fn transition_creator(app: &mut App, ctx: &egui::Context) {
                                 }
                             });
                         });
-                        slider_row(ui, "Angle", &mut d.angle, -180.0..=180.0, "°");
-                        ui.horizontal(|ui| {
-                            ui.add_space(22.0);
-                            ui.add_sized([96.0, 18.0], egui::Label::new("Bands / tiles"));
-                            ui.add(egui::Slider::new(&mut d.count, 1..=40));
-                        });
-                        slider_row(ui, "Softness", &mut d.softness, 0.0..=1.0, "");
-                        ui.horizontal(|ui| {
-                            ui.add_space(22.0);
-                            ui.checkbox(&mut d.reverse, "Reverse direction");
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add_space(22.0);
-                            ui.add_sized([96.0, 18.0], egui::Label::new("Easing"));
-                            egui::ComboBox::from_id_salt("tc-ease").selected_text(d.easing.label()).show_ui(ui, |ui| {
-                                for e in Easing::ALL {
-                                    if e != Easing::Hold {
-                                        ui.selectable_value(&mut d.easing, e, e.label());
-                                    }
-                                }
+                        if d.pattern != WipePattern::Cut {
+                            slider_row(ui, "Angle", &mut d.angle, -180.0..=180.0, "°");
+                            ui.horizontal(|ui| {
+                                ui.add_space(22.0);
+                                ui.add_sized([96.0, 18.0], egui::Label::new("Bands / tiles"));
+                                ui.add(egui::Slider::new(&mut d.count, 1..=40));
                             });
-                        });
+                            slider_row(ui, "Softness", &mut d.softness, 0.0..=1.0, "");
+                            ui.horizontal(|ui| {
+                                ui.add_space(22.0);
+                                ui.checkbox(&mut d.reverse, "Reverse direction");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_space(22.0);
+                                ui.add_sized([96.0, 18.0], egui::Label::new("Easing"));
+                                egui::ComboBox::from_id_salt("tc-ease").selected_text(d.easing.label()).show_ui(ui, |ui| {
+                                    for e in Easing::ALL {
+                                        if e != Easing::Hold {
+                                            ui.selectable_value(&mut d.easing, e, e.label());
+                                        }
+                                    }
+                                });
+                            });
+                        }
                     });
                     section(ui, "Outgoing clip (A) at the end", false, |ui| {
                         slider_row(ui, "Scale", &mut d.a_scale, 0.0..=5.0, "×");
@@ -546,6 +619,97 @@ pub fn transition_creator(app: &mut App, ctx: &egui::Context) {
                             color_row(ui, "Edge color", &mut d.edge_color);
                         }
                     });
+                    section(ui, "Stinger (hard cut behind a graphic)", d.pattern == WipePattern::Cut || d.stinger_media.is_some(), |ui| {
+                        ui.label(RichText::new("A stinger covers the frame with an animation and cuts to the next shot while hidden.").small().color(theme::text_dim()));
+                        ui.horizontal(|ui| {
+                            ui.add_space(22.0);
+                            let mut is_cut = d.pattern == WipePattern::Cut;
+                            if ui.checkbox(&mut is_cut, "Hard cut").changed() {
+                                d.pattern = if is_cut { WipePattern::Cut } else { WipePattern::Dissolve };
+                            }
+                        });
+                        slider_row(ui, "Cut point", &mut d.cut, 0.0..=1.0, "");
+                        ui.horizontal(|ui| {
+                            ui.add_space(22.0);
+                            if ui.button("📂 Video stinger…").on_hover_text("A video file (with alpha, green screen or black background)").clicked() {
+                                if let Some(path) = rfd::FileDialog::new().add_filter("Video", crate::media::VIDEO_EXT).add_filter("All files", &["*"]).pick_file() {
+                                    let sm = d.stinger_media.get_or_insert_with(Default::default);
+                                    sm.path = path;
+                                    if d.pattern != WipePattern::Cut {
+                                        d.pattern = WipePattern::Cut;
+                                    }
+                                }
+                            }
+                            if d.stinger_media.is_some() && ui.button("✖ Remove video").clicked() {
+                                d.stinger_media = None;
+                            }
+                        });
+                        if let Some(sm) = d.stinger_media.as_mut() {
+                            let name = sm.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            ui.horizontal(|ui| {
+                                ui.add_space(22.0);
+                                ui.label(RichText::new(format!("🎞 {name}")).strong());
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_space(22.0);
+                                ui.add_sized([96.0, 18.0], egui::Label::new("Background"));
+                                egui::ComboBox::from_id_salt("tc-key").selected_text(sm.key.label()).show_ui(ui, |ui| {
+                                    for k in crate::transitions::StingerKey::ALL {
+                                        ui.selectable_value(&mut sm.key, k, k.label());
+                                    }
+                                });
+                            });
+                            if matches!(sm.key, crate::transitions::StingerKey::Green | crate::transitions::StingerKey::Blue) {
+                                slider_row(ui, "Key tolerance", &mut sm.tolerance, 0.02..=1.0, "");
+                            }
+                            let rd = tc.renderer.get_or_insert_with(crate::render::Renderer::new);
+                            match rd.stinger_duration(&sm.path) {
+                                Some(len) => {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(22.0);
+                                        ui.label(RichText::new(format!("Length {len:.2} s")).color(theme::text_dim()));
+                                        if ui.small_button("Use as transition duration").clicked() {
+                                            tc.duration = len;
+                                        }
+                                    });
+                                }
+                                None => {
+                                    ui.colored_label(theme::ORANGE, "This file can't be decoded as video");
+                                }
+                            }
+                        }
+                    });
+                    section(ui, "Motion graphic overlay", d.overlay.is_some(), |ui| {
+                        ui.label(RichText::new("Animated shapes drawn over the transition, stretched to its duration.").small().color(theme::text_dim()));
+                        ui.horizontal(|ui| {
+                            ui.add_space(22.0);
+                            ui.menu_button(if d.overlay.is_some() { "Change graphic…" } else { "➕ Add graphic…" }, |ui| {
+                                for i in 0..super::motion_designer::motion_preset_count(&app.config.motion_templates) {
+                                    if let Some((n, m)) = super::motion_designer::motion_preset(i, &app.config.motion_templates) {
+                                        if ui.button(&n).clicked() {
+                                            d.overlay = Some(m);
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            });
+                            if d.overlay.is_some() && ui.button("✖ Remove").clicked() {
+                                d.overlay = None;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_space(22.0);
+                            if ui.button("Use Motion Designer graphic").on_hover_text("Takes the graphic currently open in the Motion Designer").clicked() {
+                                d.overlay = Some(app.mdesigner.mg.clone());
+                            }
+                            if let Some(m) = &d.overlay {
+                                if ui.button("🎬 Edit in Motion Designer").clicked() {
+                                    app.mdesigner.mg = m.clone();
+                                    app.mdesigner.open = true;
+                                }
+                            }
+                        });
+                    });
                 });
             });
             ui.separator();
@@ -562,7 +726,11 @@ pub fn transition_creator(app: &mut App, ctx: &egui::Context) {
                     }
                 };
                 let (a, b) = tc.samples.as_ref().unwrap();
-                let frame = crate::transitions::apply_custom(&tc.design, a, b, p);
+                let stinger = match &tc.design.stinger_media {
+                    Some(sm) => tc.renderer.get_or_insert_with(crate::render::Renderer::new).stinger_frame(sm, p, a.w, a.h),
+                    None => None,
+                };
+                let frame = crate::transitions::apply_custom_with(&tc.design, a, b, p, stinger.as_ref());
                 let mut bg = Img::filled(frame.w, frame.h, [0.0, 0.0, 0.0, 1.0]);
                 crate::img::composite(&mut bg, &frame, crate::img::BlendMode::Normal, 1.0);
                 let ci = egui::ColorImage::from_rgba_unmultiplied([bg.w, bg.h], &bg.to_rgba8());

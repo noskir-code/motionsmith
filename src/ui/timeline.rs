@@ -37,6 +37,7 @@ pub enum DropSrc {
     Title(usize),
     Generator(usize),
     Particles(usize),
+    Motion(usize),
     /// Clips moved on the timeline: (id, original start, original track).
     Moved(Vec<(Id, f64, Id)>),
 }
@@ -118,6 +119,23 @@ impl Geo {
     }
 }
 
+/// A colour label's colour (`None` for "no label").
+fn label_color(i: u8) -> Option<Color32> {
+    let c = theme::LABELS[i as usize % theme::LABELS.len()];
+    (c != Color32::TRANSPARENT).then_some(c)
+}
+
+fn lerp_color(a: Color32, b: Color32, k: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// Black or white, whichever reads better on `bg`.
+fn ink_on(bg: Color32) -> Color32 {
+    let l = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
+    if l > 150.0 { Color32::BLACK } else { Color32::WHITE }
+}
+
 fn clip_color(app: &App, c: &Clip) -> Color32 {
     match &c.source {
         ClipSource::Media(id) => match app.project.media(*id).map(|m| m.kind) {
@@ -163,21 +181,15 @@ fn tick_step(zoom: f32, fps: f64) -> (f64, f64) {
         600.0,
         1800.0,
     ];
-    let major = candidates.iter().copied().find(|s| *s as f32 * zoom >= 80.0).unwrap_or(3600.0);
+    let major = candidates.iter().copied().find(|s| *s as f32 * zoom >= 100.0).unwrap_or(3600.0);
     let minor = if major <= 10.0 / fps + 1e-9 { 1.0 / fps } else { major / 5.0 };
     (major, minor)
 }
 
-fn ruler_label(t: f64, step: f64, fps: f64) -> String {
-    let secs = t.round() as i64;
-    if step < 1.0 {
-        let f = ((t - t.floor()) * fps).round() as i64;
-        format!("{}:{:02}:{:02}", (t as i64) / 60, (t as i64) % 60, f)
-    } else if secs >= 3600 {
-        format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
-    } else {
-        format!("{}:{:02}", secs / 60, secs % 60)
-    }
+/// Ruler labels: HH:MM:SS:FF, like the Monitor.
+fn ruler_label(t: f64, _step: f64, fps: f64) -> String {
+    // snap to the frame so 0:59.9999 doesn't read one frame early
+    crate::model::timecode((t * fps).round() / fps, fps)
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
@@ -258,6 +270,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             fill = Color32::from_rgb(fill.r() + 8, fill.g() + 12, fill.b() + 22);
         }
         lane_p.rect_filled(*r, 0.0, fill);
+        // the track's colour label tints its whole lane
+        if let Some(lc) = label_color(t.color) {
+            lane_p.rect_filled(*r, 0.0, lc.gamma_multiply(0.10));
+            lane_p.line_segment([r.left_bottom() - vec2(0.0, 0.5), r.right_bottom() - vec2(0.0, 0.5)], Stroke::new(1.0, lc.gamma_multiply(0.35)));
+        }
         if t.locked {
             let mut x = r.min.x - (r.min.x % 14.0);
             while x < r.max.x {
@@ -373,14 +390,49 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 (c.end() - tr.duration.min(c.duration), c.end())
             };
-            let r = Rect::from_min_max(pos2(g.x(a), row.min.y + 18.0), pos2(g.x(b).max(g.x(a) + 6.0), (row.min.y + 34.0).min(row.max.y - 2.0)));
-            let sel = app.sel_transition == Some((c.id, is_in));
-            lane_p.rect_filled(r, 3.0, if sel { theme::ORANGE } else { Color32::from_rgba_unmultiplied(255, 255, 255, 70) });
-            lane_p.line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.0, Color32::from_black_alpha(120)));
-            if r.width() > 40.0 {
-                lane_p.text(r.center(), egui::Align2::CENTER_CENTER, tr.kind.label(), egui::FontId::proportional(10.0), Color32::BLACK);
+            // Keep a readable minimum width when zoomed out: centred on the cut for
+            // cross-fades, anchored to the clip edge for fade-ins/outs.
+            const MIN_W: f32 = 14.0;
+            let (mut x0, mut x1) = (g.x(a), g.x(b));
+            if x1 - x0 < MIN_W {
+                if cross {
+                    let m = g.x(c.start);
+                    (x0, x1) = (m - MIN_W / 2.0, m + MIN_W / 2.0);
+                } else if is_in {
+                    x1 = x0 + MIN_W;
+                } else {
+                    x0 = x1 - MIN_W;
+                }
             }
-            let resp = ui.interact(r, ui.scope_id().with(("tr", c.id, is_in)), Sense::click()).on_hover_text(format!("{} ({:.2}s)", tr.kind.label(), tr.duration));
+            let y0 = row.min.y + 16.0;
+            let y1 = (row.max.y - 3.0).max(y0 + 10.0);
+            let r = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+            let sel = app.sel_transition == Some((c.id, is_in));
+            let fill = if sel { theme::ORANGE } else { Color32::from_rgb(225, 230, 245) };
+            let ink = Color32::from_rgb(30, 34, 48);
+            lane_p.rect_filled(r, 3.0, fill);
+            lane_p.rect_stroke(r, 3.0, Stroke::new(1.5, ink), egui::StrokeKind::Inside);
+            // bowtie: two triangles meeting in the middle
+            let wide = r.width() > 70.0;
+            let inner = r.shrink2(egui::vec2(3.0, 4.0));
+            let isz = egui::vec2(inner.width().min(inner.height() * 1.6).min(18.0), inner.height().min(12.0));
+            let ic = if wide {
+                Rect::from_min_size(pos2(inner.left() + 2.0, inner.center().y - isz.y / 2.0), isz)
+            } else {
+                Rect::from_center_size(inner.center(), isz)
+            };
+            let ink_t = ink.gamma_multiply(0.75);
+            for tri in [
+                vec![ic.left_top(), ic.left_bottom(), ic.center()],
+                vec![ic.right_top(), ic.right_bottom(), ic.center()],
+            ] {
+                lane_p.add(egui::Shape::convex_polygon(tri, ink_t, Stroke::NONE));
+            }
+            if wide {
+                let tp = lane_p.with_clip_rect(r.shrink(2.0).intersect(lane_p.clip_rect()));
+                tp.text(pos2(ic.right() + 5.0, r.center().y), egui::Align2::LEFT_CENTER, tr.kind.label(), egui::FontId::proportional(10.5), ink);
+            }
+            let resp = ui.interact(r, ui.scope_id().with(("tr", c.id, is_in)), Sense::click()).on_hover_text(format!("{} ({})", tr.kind.label(), app.project.settings.timecode(tr.duration)));
             if resp.clicked() {
                 app.sel_transition = Some((c.id, is_in));
                 app.selection = vec![c.id];
@@ -562,7 +614,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let mut dt = mouse_t - grab_t;
                 let min_start = origs.iter().map(|o| o.1).fold(f64::INFINITY, f64::min);
                 dt = dt.max(-min_start);
-                // snapping on any moving clip edge
+                // snapping on the left and right edge of every moving clip
+                let mut snapped = false;
                 if app.tl.snapping {
                     let pts = snap_points(app, &ids);
                     let thr = 8.0 / g.zoom as f64;
@@ -581,10 +634,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     if let Some((d, p)) = best {
                         dt += d;
                         app.tl.snap_line = Some(p);
+                        snapped = true;
                     }
                 }
                 dt = dt.max(-min_start);
-                dt = app.project.settings.snap(dt);
+                // a snapped edge stays exactly on its point (rounding to frames
+                // would pull a right edge off it when a clip isn't whole frames long)
+                if !snapped {
+                    dt = app.project.settings.snap(dt);
+                }
                 let hovered_row = row_at(pos.y).map(|r| r as i64).unwrap_or(primary_row as i64);
                 let off = hovered_row - primary_row as i64;
                 let primary_kind = app.project.clip(primary).and_then(|c| app.project.track(c.track)).map(|t| t.kind);
@@ -738,12 +796,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         if let Some(payload) = egui::DragAndDrop::payload::<Payload>(&ctx) {
             let below = row_rects.last().map(|(_, r)| pos.y > r.max.y + 1.0).unwrap_or(true);
-            if below && app.config.edit.auto_add_tracks && matches!(*payload, Payload::Media(_) | Payload::Title(_) | Payload::Generator(_) | Payload::Particles(_)) {
+            if below && app.config.edit.auto_add_tracks && matches!(*payload, Payload::Media(_) | Payload::Title(_) | Payload::Generator(_) | Payload::Particles(_) | Payload::Motion(_)) {
                 new_track_drop(app, &ctx, &lane_p, &g, &row_rects, pos, &payload, released);
             } else {
                 handle_drop(app, &ctx, &lane_p, &g, &row_rects, &clip_rects, pos, &payload, released);
             }
         }
+    }
+
+    if app.project.clips.is_empty() {
+        let msg = if egui::DragAndDrop::payload::<Payload>(&ctx).is_some() { "Release on a track to place it here" } else { "Drag media, titles, effects or motion graphics here from the library above — or drop files from your file manager" };
+        ui.painter_at(lanes).text(lanes.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(14.0), theme::text_dim());
     }
 
     // ------------------------------------------------ ruler, markers, playhead
@@ -787,6 +850,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if let Some(s) = app.tl.snap_line {
         let x = g.x(s);
         lane_p.line_segment([pos2(x, lanes.min.y), pos2(x, lanes.max.y)], Stroke::new(1.0, Color32::from_rgb(255, 230, 80)));
+    }
+    // frames in the timeline cache
+    super::tcache::ruler_band(app, &rp, ruler, |t| g.x(t));
+    // recording from the microphone: the part recorded so far
+    if let Some((_, a, b)) = app.recorder.recording_region(app.playhead) {
+        let (xa, xb) = (g.x(a).max(lanes.min.x), g.x(b).min(lanes.max.x).max(g.x(a) + 2.0));
+        let red = Color32::from_rgb(220, 50, 45);
+        rp.rect_filled(Rect::from_min_max(pos2(xa, ruler.max.y - 6.0), pos2(xb, ruler.max.y)), 0.0, red);
+        lane_p.rect_filled(Rect::from_min_max(pos2(xa, lanes.min.y), pos2(xb, lanes.max.y)), 0.0, red.gamma_multiply(0.12));
+        lane_p.text(pos2(xa + 4.0, lanes.min.y + 4.0), egui::Align2::LEFT_TOP, "● REC", egui::FontId::proportional(12.0), red);
+        ctx.request_repaint();
     }
     let px = g.x(app.playhead);
     if px >= lanes.min.x - 1.0 && px <= lanes.max.x + 1.0 {
@@ -864,6 +938,31 @@ fn snap_time(app: &mut App, g: &Geo, t: f64, ignore: &[Id]) -> f64 {
     }
 }
 
+/// The start of a `dur`-long item dropped at `t`, snapped on whichever of
+/// its two edges (left or right) is nearer a snap point.
+fn snap_span(app: &mut App, g: &Geo, t: f64, dur: f64, ignore: &[Id]) -> f64 {
+    if !app.tl.snapping {
+        return app.project.settings.snap(t);
+    }
+    let thr = 8.0 / g.zoom as f64;
+    let mut best: Option<(f64, f64)> = None;
+    for p in snap_points(app, ignore) {
+        for edge in [t, t + dur] {
+            let d = p - edge;
+            if d.abs() < thr && best.is_none_or(|b| d.abs() < b.0.abs()) {
+                best = Some((d, p));
+            }
+        }
+    }
+    match best {
+        Some((d, p)) => {
+            app.tl.snap_line = Some(p);
+            (t + d).max(0.0)
+        }
+        None => app.project.settings.snap(t),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_drop(
     app: &mut App,
@@ -892,8 +991,8 @@ fn handle_drop(
                 TrackKind::Video => true,
                 TrackKind::Audio => m.has_audio,
             };
-            let t = snap_time(app, g, t, &[]);
             let dur = media_duration(app, &m);
+            let t = snap_span(app, g, t, dur, &[]);
             let busy = !app.project.is_free(track.id, t, t + dur, &[]);
             ghost(p, row, t, t + dur, ok && !track.locked);
             draw_ghost_thumb(app, ctx, p, g, row, t, &m);
@@ -911,14 +1010,15 @@ fn handle_drop(
                 finish_library_drop(app, pd, busy_any);
             }
         }
-        Payload::Title(i) | Payload::Generator(i) | Payload::Particles(i) => {
+        Payload::Title(i) | Payload::Generator(i) | Payload::Particles(i) | Payload::Motion(i) => {
             let ok = track.kind == TrackKind::Video && !track.locked;
-            let t = snap_time(app, g, t, &[]);
             let dur = match payload {
                 Payload::Title(_) => app.config.edit.title_duration,
                 Payload::Particles(_) => 6.0f64.max(app.config.edit.title_duration),
+                Payload::Motion(_) => src_duration(app, &DropSrc::Motion(*i)),
                 _ => app.config.edit.image_duration,
             };
+            let t = snap_span(app, g, t, dur, &[]);
             let busy = !app.project.is_free(track.id, t, t + dur, &[]);
             ghost(p, row, t, t + dur, ok);
             drop_label(p, row, g.x(t), &app.project.settings.timecode(t), busy);
@@ -926,10 +1026,24 @@ fn handle_drop(
                 let src = match payload {
                     Payload::Title(_) => DropSrc::Title(*i),
                     Payload::Particles(_) => DropSrc::Particles(*i),
+                    Payload::Motion(_) => DropSrc::Motion(*i),
                     _ => DropSrc::Generator(*i),
                 };
                 let pd = PendingDrop { src, track: track.id, t, pos, hovered: hovered_clip };
                 finish_library_drop(app, pd, busy);
+            }
+        }
+        Payload::Stock(i) => {
+            let Some(item) = app.stock.items.get(*i).cloned() else { return };
+            let audio = item.kind == crate::stock::Kind::Audio;
+            let ok = !track.locked && (track.kind == TrackKind::Video) != audio;
+            let dur = if item.kind == crate::stock::Kind::Photo { app.config.edit.image_duration } else { item.duration.max(1.0) };
+            let t = snap_span(app, g, t, dur, &[]);
+            ghost(p, row, t, t + dur, ok);
+            let msg = if ok { format!("⬇ {}", app.project.settings.timecode(t)) } else if audio { "audio needs an audio track".into() } else { "needs a video track".into() };
+            drop_label(p, row, g.x(t), &msg, false);
+            if released && ok {
+                super::stock::fetch(app, ctx, *i, Some((track.id, t)), false);
             }
         }
         Payload::Effect(k) => {
@@ -942,6 +1056,43 @@ fn handle_drop(
                     }
                     if released && ok {
                         app.apply_effect(*k, Some(id));
+                    }
+                }
+        }
+        Payload::EffectPreset(ei) => {
+            if let Some(id) = hovered_clip
+                && let Some((_, r)) = clip_rects.iter().find(|(c, _)| *c == id) {
+                    let ok = track.kind == TrackKind::Video;
+                    p.rect_stroke(*r, 4.0, Stroke::new(2.5, if ok { theme::ORANGE } else { Color32::RED }), StrokeKind::Inside);
+                    if let Some((name, _)) = app.config.effect_presets.get(*ei).filter(|_| ok) {
+                        p.text(r.center(), egui::Align2::CENTER_CENTER, format!("+ {name}"), egui::FontId::proportional(12.0), Color32::WHITE);
+                    }
+                    if released && ok {
+                        app.apply_effect_preset(*ei, id);
+                    }
+                }
+        }
+        Payload::Look(_) | Payload::Animation(_) | Payload::Ofx(_) => {
+            if let Some(id) = hovered_clip
+                && let Some((_, r)) = clip_rects.iter().find(|(c, _)| *c == id) {
+                    let ok = track.kind == TrackKind::Video;
+                    p.rect_stroke(*r, 4.0, Stroke::new(2.5, if ok { theme::ORANGE } else { Color32::RED }), StrokeKind::Inside);
+                    let name = match payload {
+                        Payload::Look(i) => crate::effects_pro::looks().get(*i).map(|l| l.0.to_string()).unwrap_or_default(),
+                        Payload::Animation(i) => crate::animations::PRESETS.get(*i).map(|p| p.name.to_string()).unwrap_or_default(),
+                        Payload::Ofx(i) => crate::ofx::plugins().get(*i).map(|p| p.label.clone()).unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    if ok {
+                        p.text(r.center(), egui::Align2::CENTER_CENTER, format!("+ {name}"), egui::FontId::proportional(12.0), Color32::WHITE);
+                    }
+                    if released && ok {
+                        match payload {
+                            Payload::Look(i) => app.apply_look(*i, id),
+                            Payload::Animation(i) => app.apply_animation(*i, id),
+                            Payload::Ofx(i) => app.apply_ofx(*i, id),
+                            _ => {}
+                        }
                     }
                 }
         }
@@ -983,12 +1134,20 @@ fn handle_drop(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_clip(app: &mut App, ctx: &egui::Context, p: &egui::Painter, c: &Clip, track: &Track, r: Rect, selected: bool, g: &Geo) {
-    let base = clip_color(app, c);
+    let kind_col = clip_color(app, c);
+    let lab = label_color(c.label);
+    // a colour label paints the clip's header and tints its body
+    let base = lab.unwrap_or(kind_col);
     let vis = r.intersect(g.lanes);
     let cp = p.with_clip_rect(vis);
-    cp.rect_filled(r, 5.0, base.gamma_multiply(0.55));
+    let body_col = match lab {
+        Some(l) => lerp_color(kind_col, l, 0.45).gamma_multiply(0.6),
+        None => kind_col.gamma_multiply(0.55),
+    };
+    cp.rect_filled(r, 5.0, body_col);
     let head = Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + 16.0));
     cp.rect_filled(head, egui::CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 }, base);
+    let head_ink = if lab.is_some() { ink_on(base) } else { Color32::WHITE };
 
     let body = Rect::from_min_max(pos2(r.min.x, head.max.y), r.max);
     let is_audio_track = track.kind == TrackKind::Audio;
@@ -1091,15 +1250,48 @@ fn draw_clip(app: &mut App, ctx: &egui::Context, p: &egui::Painter, c: &Clip, tr
         cp.text(pos2(lx, head.center().y), egui::Align2::LEFT_CENTER, "🔗", egui::FontId::proportional(10.0), Color32::WHITE);
         lx += 14.0;
     }
-    if !c.effects.is_empty() {
-        let br = Rect::from_min_size(pos2(lx, head.min.y + 2.0), vec2(18.0, 12.0));
-        cp.rect_filled(br, 3.0, theme::ORANGE);
-        cp.text(br.center(), egui::Align2::CENTER_CENTER, "fx", egui::FontId::proportional(10.0), Color32::BLACK);
-        lx += 22.0;
+    // badges: effects (with how many) and motion-tracking data
+    let badge = |lx: &mut f32, text: String, fill: Color32| {
+        let w = 8.0 + text.chars().count() as f32 * 6.0;
+        let br = Rect::from_min_size(pos2(*lx, head.min.y + 2.0), vec2(w, 12.0));
+        cp.rect_filled(br, 3.0, fill);
+        // outlined so it still stands out on a header of the same colour label
+        cp.rect_stroke(br, 3.0, Stroke::new(1.0, Color32::from_black_alpha(140)), StrokeKind::Inside);
+        cp.text(br.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(9.5), Color32::BLACK);
+        *lx += w + 4.0;
+    };
+    let n_fx = if is_audio_track { c.audio_fx.len() } else { c.effects.len() };
+    if n_fx > 0 {
+        badge(&mut lx, if n_fx > 1 { format!("fx {n_fx}") } else { "fx".into() }, theme::ORANGE);
     }
-    cp.text(pos2(lx, head.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(11.5), Color32::WHITE);
-    if theme::LABELS[c.label as usize % 8] != Color32::TRANSPARENT {
-        cp.rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 3.0)), 0.0, theme::LABELS[c.label as usize % 8]);
+    let n_trk = c.trackers.iter().filter(|t| !t.points.is_empty()).count();
+    if n_trk > 0 && !is_audio_track {
+        badge(&mut lx, if n_trk > 1 { format!("track {n_trk}") } else { "track".into() }, Color32::from_rgb(240, 220, 80));
+    }
+    // track mattes: the clip cut by the track above, and the clip used as its matte
+    if c.matte != crate::model::MatteMode::None && !is_audio_track {
+        let br = Rect::from_min_size(pos2(lx, head.min.y + 2.0), vec2(40.0, 12.0));
+        cp.rect_filled(br, 3.0, Color32::from_rgb(90, 200, 230));
+        cp.text(br.center(), egui::Align2::CENTER_CENTER, "◐ matte", egui::FontId::proportional(9.5), Color32::BLACK);
+        lx += 44.0;
+    }
+    let used_as_matte = {
+        let vids: Vec<crate::model::Id> = app.project.video_tracks().map(|t| t.id).collect();
+        !is_audio_track && vids.iter().position(|&id| id == c.track).filter(|&i| i > 0).is_some_and(|i| {
+            app.project.clips.iter().any(|o| o.track == vids[i - 1] && o.matte != crate::model::MatteMode::None && !o.disabled && o.start < c.end() && c.start < o.end())
+        })
+    };
+    if used_as_matte {
+        let br = Rect::from_min_size(pos2(lx, head.min.y + 2.0), vec2(78.0, 12.0));
+        cp.rect_filled(br, 3.0, Color32::from_rgb(90, 200, 230));
+        cp.text(br.center(), egui::Align2::CENTER_CENTER, "used as matte", egui::FontId::proportional(9.5), Color32::BLACK);
+        lx += 82.0;
+    }
+    cp.text(pos2(lx, head.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(11.5), head_ink);
+    if let Some(l) = lab {
+        // a band down the left edge, readable even on short or narrow clips
+        let band = Rect::from_min_size(pos2(r.min.x, head.max.y), vec2(5.0_f32.min(r.width() * 0.3), (r.max.y - head.max.y).max(0.0)));
+        cp.rect_filled(band, egui::CornerRadius { nw: 0, ne: 0, sw: 5, se: 0 }, l);
     }
 
     if c.disabled {
@@ -1109,7 +1301,11 @@ fn draw_clip(app: &mut App, ctx: &egui::Context, p: &egui::Painter, c: &Clip, tr
     if c.audio.muted && is_audio_track {
         cp.text(pos2(r.max.x - 14.0, head.center().y), egui::Align2::CENTER_CENTER, "🔇", egui::FontId::proportional(11.0), Color32::WHITE);
     }
-    let stroke = if selected { Stroke::new(2.0, Color32::WHITE) } else { Stroke::new(1.0, Color32::from_black_alpha(160)) };
+    let stroke = match (selected, lab) {
+        (true, _) => Stroke::new(2.0, Color32::WHITE),
+        (false, Some(l)) => Stroke::new(1.5, l),
+        (false, None) => Stroke::new(1.0, Color32::from_black_alpha(160)),
+    };
     cp.rect_stroke(r, 5.0, stroke, StrokeKind::Inside);
     // trim handles
     if selected && r.width() > 24.0 {
@@ -1137,13 +1333,20 @@ fn track_header(app: &mut App, ui: &mut egui::Ui, t: &Track, r: Rect) {
             app.sel_transition = None;
         }
     }
+    if hresp.secondary_clicked() && !selected {
+        app.selected_tracks = vec![t.id];
+    }
+    hresp.context_menu(|ui| track_menu(app, ui, t));
     let p = ui.painter();
     p.rect_filled(r, 0.0, if selected { theme::accent_dim().gamma_multiply(0.55) } else { theme::bg2() });
+    let tlab = label_color(t.color);
+    if let Some(l) = tlab {
+        // tint the header and put a wide band on its right edge
+        p.rect_filled(r, 0.0, l.gamma_multiply(if selected { 0.12 } else { 0.22 }));
+        p.rect_filled(Rect::from_min_size(pos2(r.max.x - 5.0, r.min.y), vec2(5.0, r.height())), 0.0, l);
+    }
     if selected {
         p.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.0, theme::accent()), StrokeKind::Inside);
-    }
-    if theme::LABELS[t.color as usize % 8] != Color32::TRANSPARENT {
-        p.rect_filled(Rect::from_min_size(pos2(r.max.x - 4.0, r.min.y), vec2(4.0, r.height())), 0.0, theme::LABELS[t.color as usize % 8]);
     }
     if t.kind == TrackKind::Audio && app.config.audio.meters_in_headers {
         let pk = app.audio.track_peak(t.id);
@@ -1182,36 +1385,7 @@ fn track_header(app: &mut App, ui: &mut egui::Ui, t: &Track, r: Rect) {
             if lr.double_clicked() {
                 app.tl.renaming = Some((t.id, t.name.clone()));
             }
-            lr.context_menu(|ui| {
-                if ui.button("Rename").clicked() {
-                    app.tl.renaming = Some((t.id, t.name.clone()));
-                    ui.close();
-                }
-                if ui.button("Add Video Track").clicked() {
-                    app.project.add_track(TrackKind::Video);
-                    ui.close();
-                }
-                if ui.button("Add Audio Track").clicked() {
-                    app.project.add_track(TrackKind::Audio);
-                    ui.close();
-                }
-                ui.menu_button("Track Height", |ui| {
-                    for (name, h) in [("Small", 36.0), ("Medium", 56.0), ("Large", 84.0), ("Huge", 120.0)] {
-                        if ui.button(name).clicked() {
-                            if let Some(tr) = app.project.track_mut(t.id) {
-                                tr.height = h;
-                            }
-                            ui.close();
-                        }
-                    }
-                });
-                let same_kind = app.project.tracks.iter().filter(|x| x.kind == t.kind).count();
-                if ui.add_enabled(same_kind > 1, egui::Button::new("Delete Track")).clicked() {
-                    app.project.remove_track(t.id);
-                    app.selection.clear();
-                    ui.close();
-                }
-            });
+            lr.context_menu(|ui| track_menu(app, ui, t));
         }
     });
     let by = r.max.y - 24.0;
@@ -1233,6 +1407,123 @@ fn track_header(app: &mut App, ui: &mut egui::Ui, t: &Track, r: Rect) {
             ui.add(egui::DragValue::new(&mut tr.volume_db).range(-60.0..=12.0).speed(0.2).suffix("dB").max_decimals(1)).on_hover_text("Track volume");
         }
     });
+}
+
+/// Right-click menu of a track header.
+fn track_menu(app: &mut App, ui: &mut egui::Ui, t: &Track) {
+    let id = t.id;
+    let video = t.kind == TrackKind::Video;
+    let kind_name = if video { "Video" } else { "Audio" };
+    ui.label(RichText::new(&t.name).strong());
+    ui.separator();
+    if ui.button("✏ Rename…").clicked() {
+        app.tl.renaming = Some((id, t.name.clone()));
+        ui.close();
+    }
+    ui.menu_button("➕ Add Track", |ui| {
+        if ui.button(format!("{kind_name} track above")).clicked() {
+            let n = app.project.insert_track_near(id, t.kind, true);
+            app.selected_tracks = vec![n];
+            ui.close();
+        }
+        if ui.button(format!("{kind_name} track below")).clicked() {
+            let n = app.project.insert_track_near(id, t.kind, false);
+            app.selected_tracks = vec![n];
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Video track (top)").clicked() {
+            app.project.add_track(TrackKind::Video);
+            ui.close();
+        }
+        if ui.button("Audio track (bottom)").clicked() {
+            app.project.add_track(TrackKind::Audio);
+            ui.close();
+        }
+    });
+    if ui.button("⧉ Duplicate Track (with clips)").clicked() {
+        if let Some(n) = app.project.duplicate_track(id) {
+            app.selected_tracks = vec![n];
+        }
+        ui.close();
+    }
+    ui.horizontal(|ui| {
+        if ui.button("⬆ Move Up").clicked() && !app.project.move_track(id, true) {
+            app.notify("Already the top track of its kind");
+        }
+        if ui.button("⬇ Move Down").clicked() && !app.project.move_track(id, false) {
+            app.notify("Already the bottom track of its kind");
+        }
+    });
+    ui.separator();
+    let Some(tr) = app.project.track_mut(id) else { return };
+    ui.checkbox(&mut tr.muted, if video { "Hide track" } else { "Mute track" });
+    ui.checkbox(&mut tr.locked, "Lock track");
+    if !video {
+        ui.checkbox(&mut tr.solo, "Solo");
+    }
+    ui.menu_button("🎨 Colour", |ui| {
+        const NAMES: [&str; 8] = ["None", "Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Pink"];
+        for (i, name) in NAMES.iter().enumerate() {
+            let c = theme::LABELS[i];
+            let text = if c == Color32::TRANSPARENT { RichText::new(*name) } else { RichText::new(format!("■ {name}")).color(c) };
+            if ui.selectable_label(tr.color as usize == i, text).clicked() {
+                tr.color = i as u8;
+                ui.close();
+            }
+        }
+    });
+    ui.menu_button("↕ Height", |ui| {
+        for (name, h) in [("Small", 36.0), ("Medium", 56.0), ("Large", 84.0), ("Huge", 120.0)] {
+            if ui.selectable_label((tr.height - h).abs() < 0.5, name).clicked() {
+                tr.height = h;
+                ui.close();
+            }
+        }
+    });
+    if video {
+        ui.menu_button("◩ Blend Mode", |ui| {
+            for m in crate::img::BlendMode::ALL {
+                if ui.selectable_label(tr.blend == m, m.label()).clicked() {
+                    tr.blend = m;
+                    ui.close();
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Opacity");
+            ui.add(egui::Slider::new(&mut tr.opacity, 0.0..=100.0).suffix(" %"));
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.label("Volume");
+            ui.add(egui::Slider::new(&mut tr.volume_db, -60.0..=12.0).suffix(" dB"));
+        });
+    }
+    if ui.button(if video { "✨ Track Effects…" } else { "✨ Track Audio Effects…" }).on_hover_text("Effects on the whole track, in Properties").clicked() {
+        app.selected_tracks = vec![id];
+        app.selection.clear();
+        super::dock::set_visible(app, super::dock::Pane::Properties, true);
+        ui.close();
+    }
+    ui.separator();
+    let clips: Vec<Id> = app.project.clips.iter().filter(|c| c.track == id).map(|c| c.id).collect();
+    if ui.add_enabled(!clips.is_empty(), egui::Button::new(format!("Select All Clips on Track ({})", clips.len()))).clicked() {
+        app.selection = clips.clone();
+        ui.close();
+    }
+    if ui.add_enabled(!clips.is_empty() && !t.locked, egui::Button::new("Delete All Clips on Track")).clicked() {
+        app.project.clips.retain(|c| c.track != id);
+        app.selection.retain(|s| !clips.contains(s));
+        ui.close();
+    }
+    let same_kind = app.project.tracks.iter().filter(|x| x.kind == t.kind).count();
+    if ui.add_enabled(same_kind > 1, egui::Button::new(RichText::new("🗑 Delete Track").color(Color32::from_rgb(240, 110, 100)))).on_disabled_hover_text("A project keeps at least one track of each kind").clicked() {
+        app.project.remove_track(id);
+        app.selection.retain(|s| app.project.clip(*s).is_some());
+        app.selected_tracks.retain(|s| *s != id);
+        ui.close();
+    }
 }
 
 fn clip_menu(app: &mut App, ui: &mut egui::Ui, id: Id) {
@@ -1376,6 +1667,12 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
             if b(ui, "🚩", "Add marker (M)") {
                 app.add_marker();
             }
+            let rec = app.recorder.is_recording();
+            let mic = if rec { RichText::new("🎙").size(15.0).color(Color32::from_rgb(235, 60, 50)) } else { RichText::new("🎙").size(15.0) };
+            if ui.add(egui::Button::new(mic).frame(false)).on_hover_text(if rec { "Stop recording (Alt+R)" } else { "Record audio from a microphone at the playhead (Alt+R)" }).clicked() {
+                if rec { super::recorder::toggle(app) } else { app.recorder.open = true }
+            }
+            super::tcache::toolbar(app, ui);
             ui.separator();
             ui.toggle_value(&mut app.tl.snapping, RichText::new("📌 Snap").size(13.0)).on_hover_text("Snap to edit points, markers and playhead (N)");
             ui.toggle_value(&mut app.tl.ripple, RichText::new("↪ Ripple").size(13.0)).on_hover_text("Ripple trimming shifts later clips");
@@ -1488,6 +1785,7 @@ fn new_track_drop(app: &mut App, ctx: &egui::Context, p: &egui::Painter, g: &Geo
             Payload::Title(i) => DropSrc::Title(*i),
             Payload::Generator(i) => DropSrc::Generator(*i),
             Payload::Particles(i) => DropSrc::Particles(*i),
+            Payload::Motion(i) => DropSrc::Motion(*i),
             _ => return,
         };
         resolve_drop(app, PendingDrop { src, track: id, t, pos, hovered: None }, DropChoice::Overwrite);
@@ -1526,6 +1824,7 @@ fn src_duration(app: &App, src: &DropSrc) -> f64 {
         }
         DropSrc::Generator(_) => app.config.edit.image_duration,
         DropSrc::Particles(_) => 6.0f64.max(app.config.edit.title_duration),
+        DropSrc::Motion(i) => super::motion_designer::motion_preset(*i, &app.config.motion_templates).map(|(_, m)| (m.duration as f64).max(1.0)).unwrap_or(3.0),
         DropSrc::Moved(_) => 0.0,
     }
 }
@@ -1543,6 +1842,10 @@ fn place(app: &mut App, src: &DropSrc, track: Id, t: f64) -> Vec<Id> {
         }
         DropSrc::Particles(i) => {
             library::add_particles(app, *i, Some(track), t);
+            app.selection.clone()
+        }
+        DropSrc::Motion(i) => {
+            library::add_motion(app, *i, Some(track), t);
             app.selection.clone()
         }
         DropSrc::Moved(_) => vec![],
@@ -1674,6 +1977,14 @@ pub fn resolve_drop(app: &mut App, pd: PendingDrop, choice: DropChoice) {
                     if let Some((name, ps)) = super::designers::particle_preset(*i, &app.config.particle_presets) {
                         if let Some(c) = app.project.clip_mut(h.id) {
                             c.source = ClipSource::Particles(ps);
+                            c.name = name;
+                        }
+                    }
+                }
+                DropSrc::Motion(i) => {
+                    if let Some((name, mg)) = super::motion_designer::motion_preset(*i, &app.config.motion_templates) {
+                        if let Some(c) = app.project.clip_mut(h.id) {
+                            c.source = ClipSource::MotionGraphic(mg);
                             c.name = name;
                         }
                     }

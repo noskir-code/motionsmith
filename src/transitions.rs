@@ -231,6 +231,9 @@ pub struct Transition {
     /// Design of a user-made transition (kind == Custom).
     #[serde(default)]
     pub custom: Option<CustomTransition>,
+    /// How it speeds up and slows down (Linear: even, as before).
+    #[serde(default)]
+    pub ease: crate::keyframe::Easing,
 }
 
 fn default_soft() -> f32 {
@@ -239,11 +242,16 @@ fn default_soft() -> f32 {
 
 impl Transition {
     pub fn new(kind: TransitionKind, duration: f64) -> Self {
-        Self { kind, duration, softness: 0.1, custom: None }
+        Self { kind, duration, softness: 0.1, custom: None, ease: crate::keyframe::Easing::Linear }
+    }
+
+    /// Progress `p` (0..1, even in time) after the speed curve.
+    pub fn eased(&self, p: f32) -> f32 {
+        self.ease.apply(p.clamp(0.0, 1.0))
     }
 
     pub fn custom(design: CustomTransition, duration: f64) -> Self {
-        Self { kind: TransitionKind::Custom, duration, softness: design.softness, custom: Some(design) }
+        Self { kind: TransitionKind::Custom, duration, softness: design.softness, custom: Some(design), ease: crate::keyframe::Easing::Linear }
     }
 }
 
@@ -755,10 +763,12 @@ pub enum WipePattern {
     Noise,
     Spiral,
     Stripes,
+    /// Hard cut at the cut point (stingers).
+    Cut,
 }
 
 impl WipePattern {
-    pub const ALL: [WipePattern; 11] = [
+    pub const ALL: [WipePattern; 12] = [
         WipePattern::Dissolve,
         WipePattern::Linear,
         WipePattern::Radial,
@@ -770,6 +780,7 @@ impl WipePattern {
         WipePattern::Noise,
         WipePattern::Spiral,
         WipePattern::Stripes,
+        WipePattern::Cut,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -784,6 +795,7 @@ impl WipePattern {
             WipePattern::Noise => "Noise",
             WipePattern::Spiral => "Spiral",
             WipePattern::Stripes => "Diagonal stripes",
+            WipePattern::Cut => "Hard cut (stinger)",
         }
     }
 }
@@ -821,6 +833,80 @@ pub struct CustomTransition {
     /// Glowing edge width along the wipe (0..0.2).
     pub edge: f32,
     pub edge_color: [f32; 4],
+    /// Progress (0..1) where a hard cut happens (pattern Cut / stingers).
+    pub cut: f32,
+    /// Motion graphic drawn over the transition (stretched to its length).
+    pub overlay: Option<crate::motion::MotionGraphic>,
+    /// Video stinger drawn over the transition (stretched to its length).
+    pub stinger_media: Option<StingerMedia>,
+}
+
+/// How the background of a video stinger is removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StingerKey {
+    /// The file has an alpha channel (ProRes 4444, WebM VP9 alpha, PNG…).
+    #[default]
+    Alpha,
+    /// Green-screen key.
+    Green,
+    /// Blue-screen key.
+    Blue,
+    /// Black background, screen blending (light leaks, flares).
+    Screen,
+}
+
+impl StingerKey {
+    pub const ALL: [StingerKey; 4] = [StingerKey::Alpha, StingerKey::Green, StingerKey::Blue, StingerKey::Screen];
+    pub fn label(self) -> &'static str {
+        match self {
+            StingerKey::Alpha => "Alpha channel",
+            StingerKey::Green => "Green screen",
+            StingerKey::Blue => "Blue screen",
+            StingerKey::Screen => "Black background (screen)",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StingerMedia {
+    pub path: std::path::PathBuf,
+    pub key: StingerKey,
+    /// Key tolerance (green / blue screen), 0..1.
+    pub tolerance: f32,
+}
+
+impl Default for StingerMedia {
+    fn default() -> Self {
+        Self { path: Default::default(), key: StingerKey::Alpha, tolerance: 0.35 }
+    }
+}
+
+/// Remove a stinger's background in place (premultiplied image).
+pub fn key_stinger(img: &mut Img, key: StingerKey, tolerance: f32) {
+    match key {
+        StingerKey::Alpha => {}
+        StingerKey::Screen => img.px.par_iter_mut().for_each(|p| {
+            // keep the (premultiplied) colour, make dark areas transparent
+            p[3] = p[0].max(p[1]).max(p[2]).clamp(0.0, 1.0).min(p[3]);
+        }),
+        StingerKey::Green | StingerKey::Blue => {
+            let ch = if key == StingerKey::Green { 1 } else { 2 };
+            let tol = tolerance.clamp(0.01, 1.0);
+            img.px.par_iter_mut().for_each(|p| {
+                let a0 = p[3].max(1e-6);
+                let c = [p[0] / a0, p[1] / a0, p[2] / a0];
+                let others = (0..3).filter(|i| *i != ch).map(|i| c[i]).fold(0.0f32, f32::max);
+                let screen = c[ch] - others;
+                let k = ((screen - tol * 0.25) / (tol * 0.75)).clamp(0.0, 1.0);
+                let alpha = (1.0 - k) * p[3];
+                // spill suppression
+                let mut c2 = c;
+                c2[ch] = c[ch].min(others);
+                *p = [c2[0] * alpha, c2[1] * alpha, c2[2] * alpha, alpha];
+            });
+        }
+    }
 }
 
 impl Default for CustomTransition {
@@ -847,6 +933,9 @@ impl Default for CustomTransition {
             flash_color: [1.0, 1.0, 1.0, 1.0],
             edge: 0.0,
             edge_color: [1.0, 0.7, 0.2, 1.0],
+            cut: 0.5,
+            overlay: None,
+            stinger_media: None,
         }
     }
 }
@@ -857,7 +946,7 @@ fn pattern_field(c: &CustomTransition, u: f32, v: f32, ar: f32) -> f32 {
     let (s, co) = c.angle.to_radians().sin_cos();
     let n = c.count.max(1) as f32;
     let f = match c.pattern {
-        WipePattern::Dissolve => 0.0,
+        WipePattern::Dissolve | WipePattern::Cut => 0.0,
         WipePattern::Linear => {
             let d = (u - 0.5) * co + (v - 0.5) * s;
             let ext = 0.5 * (co.abs() + s.abs());
@@ -919,6 +1008,11 @@ fn xform_layer(src: &Img, scale: f32, rot_deg: f32, ox: f32, oy: f32, alpha: f32
 }
 
 pub fn apply_custom(c: &CustomTransition, a: &Img, b: &Img, p: f32) -> Img {
+    apply_custom_with(c, a, b, p, None)
+}
+
+/// Like [`apply_custom`], with an already decoded and keyed video-stinger frame.
+pub fn apply_custom_with(c: &CustomTransition, a: &Img, b: &Img, p: f32, stinger: Option<&Img>) -> Img {
     let e = c.easing.apply(p.clamp(0.0, 1.0)).clamp(-0.5, 1.5);
     let lin = |x0: f32, x1: f32, k: f32| x0 + (x1 - x0) * k;
     let peak = 1.0 - (p * 2.0 - 1.0).abs();
@@ -945,7 +1039,9 @@ pub fn apply_custom(c: &CustomTransition, a: &Img, b: &Img, p: f32) -> Img {
         for (x, o) in row.iter_mut().enumerate() {
             let u = (x as f32 + 0.5) / w as f32;
             let i = y * w + x;
-            let (m, glow) = if c.pattern == WipePattern::Dissolve {
+            let (m, glow) = if c.pattern == WipePattern::Cut {
+                (if p >= c.cut { 1.0 } else { 0.0 }, 0.0)
+            } else if c.pattern == WipePattern::Dissolve {
                 (e.clamp(0.0, 1.0), 0.0)
             } else {
                 let f = pattern_field(c, u, v, ar);
@@ -987,6 +1083,14 @@ pub fn apply_custom(c: &CustomTransition, a: &Img, b: &Img, p: f32) -> Img {
             px[3] += (1.0 - px[3]) * k;
         });
     }
+    if let Some(st) = stinger.filter(|s| s.w == w && s.h == h) {
+        img::composite(&mut out, st, img::BlendMode::Normal, 1.0);
+    }
+    if let Some(mg) = &c.overlay {
+        let sc = w as f32 / 1920.0;
+        let im = mg.render(p.clamp(0.0, 1.0) * mg.duration, w, h, sc, 1920.0, 1920.0 * h as f32 / w as f32);
+        img::composite(&mut out, &im, img::BlendMode::Normal, 1.0);
+    }
     out
 }
 
@@ -1002,12 +1106,54 @@ pub fn custom_presets() -> Vec<(&'static str, CustomTransition)> {
         ("Diagonal stripes", CustomTransition { pattern: WipePattern::Stripes, angle: 45.0, count: 10, softness: 0.05, ..d.clone() }),
         ("Pixel noise", CustomTransition { pattern: WipePattern::Noise, softness: 0.08, edge: 0.03, edge_color: [0.3, 1.0, 0.8, 1.0], ..d.clone() }),
         ("Bounce in", CustomTransition { pattern: WipePattern::Dissolve, b_y: -1.0, b_opacity: 1.0, easing: crate::keyframe::Easing::Bounce, ..d.clone() }),
-        ("Box zoom", CustomTransition { pattern: WipePattern::Box, b_scale: 1.4, edge: 0.04, edge_color: [1.0, 1.0, 1.0, 1.0], ..d }),
+        ("Box zoom", CustomTransition { pattern: WipePattern::Box, b_scale: 1.4, edge: 0.04, edge_color: [1.0, 1.0, 1.0, 1.0], ..d.clone() }),
+        ("Burst dissolve", CustomTransition { pattern: WipePattern::Dissolve, overlay: motion_preset("Shape Burst"), ..d.clone() }),
+        ("Pulse wipe", CustomTransition { pattern: WipePattern::Radial, softness: 0.2, overlay: motion_preset("Pulse Rings"), ..d }),
     ]
+}
+
+fn motion_preset(name: &str) -> Option<crate::motion::MotionGraphic> {
+    crate::motion::presets().into_iter().find(|(n, _)| *n == name).map(|(_, m)| m)
+}
+
+/// Stinger starting points: a full-frame motion graphic with a hard cut hidden behind it.
+pub fn stinger_presets() -> Vec<(String, CustomTransition)> {
+    crate::motion::presets()
+        .into_iter()
+        .filter(|(n, _)| n.starts_with("Stinger"))
+        .map(|(n, m)| (n.to_string(), CustomTransition { pattern: WipePattern::Cut, cut: 0.5, easing: crate::keyframe::Easing::Linear, overlay: Some(m), ..Default::default() }))
+        .collect()
 }
 
 #[cfg(test)]
 mod custom_tests {
+    #[test]
+    fn stinger_hides_the_cut() {
+        use super::*;
+        let a = Img::filled(64, 36, [1.0, 0.0, 0.0, 1.0]);
+        let b = Img::filled(64, 36, [0.0, 0.0, 1.0, 1.0]);
+        for (name, st) in stinger_presets() {
+            // before / after the stinger the plain shots show
+            assert_eq!(apply_custom(&st, &a, &b, 0.0).px[0], a.px[0], "{name}");
+            let end = apply_custom(&st, &a, &b, 1.0);
+            assert!((end.px[0][2] - 1.0).abs() < 1e-3, "{name}");
+            // around the cut the graphic covers (nearly) everything
+            let mid = apply_custom(&st, &a, &b, st.cut);
+            let shots = mid.px.iter().filter(|p| (p[0] > 0.99 && p[2] < 0.01) || (p[2] > 0.99 && p[0] < 0.01 && p[1] < 0.01)).count();
+            assert!(shots < mid.px.len() / 10, "{name}: {shots} shot pixels visible at the cut");
+        }
+    }
+
+    #[test]
+    fn green_key_removes_background() {
+        use super::*;
+        let mut im = Img::filled(4, 4, [0.0, 1.0, 0.0, 1.0]);
+        im.px[0] = [0.8, 0.2, 0.1, 1.0];
+        key_stinger(&mut im, StingerKey::Green, 0.35);
+        assert!(im.px[1][3] < 0.01);
+        assert!(im.px[0][3] > 0.99);
+    }
+
     use super::*;
 
     #[test]
@@ -1022,5 +1168,14 @@ mod custom_tests {
             assert!(red as f32 > start.px.len() as f32 * 0.85, "{name} start {red}");
             assert!(blue as f32 > end.px.len() as f32 * 0.85, "{name} end {blue}");
         }
+    }
+
+    #[test]
+    fn speed_curve_keeps_the_ends() {
+        let mut t = Transition::new(TransitionKind::CrossDissolve, 1.0);
+        assert_eq!(t.eased(0.3), 0.3);
+        t.ease = crate::keyframe::Easing::EaseIn;
+        assert!(t.eased(0.3) < 0.3);
+        assert!(t.eased(0.0).abs() < 1e-5 && (t.eased(1.0) - 1.0).abs() < 1e-5);
     }
 }

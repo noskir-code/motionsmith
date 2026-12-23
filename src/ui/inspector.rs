@@ -20,6 +20,8 @@ pub enum Tab {
     Source,
     Transition,
     Masks,
+    Faces,
+    Background,
 }
 
 #[derive(Default)]
@@ -33,7 +35,6 @@ pub struct InspectorState {
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Properties").size(16.0).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             super::windows::undock_button(ui, &mut app.config.ui.undock_inspector, "properties");
             if ui.small_button("📈").on_hover_text("Keyframe Editor").clicked() {
@@ -92,6 +93,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ClipSource::Title(_) => "Title",
                 ClipSource::Adjustment => "Layer",
                 ClipSource::Particles(_) => "Particles",
+                ClipSource::MotionGraphic(_) => "Motion",
                 _ => "Generator",
             };
             tabs.push((Tab::Source, name));
@@ -102,6 +104,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         tabs.push((Tab::Effects, "Effects"));
         if !matches!(clip.source, ClipSource::Adjustment) {
             tabs.push((Tab::Masks, "Masks"));
+        }
+        if is_media && app.project.media(clip.media_id().unwrap_or(0)).map(|m| m.has_video).unwrap_or(false) {
+            tabs.push((Tab::Faces, "Faces"));
+            tabs.push((Tab::Background, "Background"));
         }
     }
     if is_audio || (is_media && clip.link.is_none() && app.project.media(clip.media_id().unwrap_or(0)).map(|m| m.has_audio && !m.has_video).unwrap_or(false)) {
@@ -138,6 +144,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     res.merge(super::designers::mask_panel(ui, &mut c.masks, &mut st.sel_mask, &mut st.mask_draw, local));
                 }
             }
+            Tab::Faces => super::faces::tab(app, ui, id),
+            Tab::Background => super::cutout::tab(app, ui, id),
             Tab::Transition => {}
         }
     });
@@ -207,6 +215,38 @@ fn timing(app: &mut App, ui: &mut egui::Ui, id: Id) {
 fn motion_tab(app: &mut App, ui: &mut egui::Ui, id: Id, local: f64) -> RowResult {
     let mut res = RowResult::default();
     let (pw, ph) = (app.project.settings.width as f32, app.project.settings.height as f32);
+    let is_video_media = app.project.clip(id).and_then(|c| c.media_id()).and_then(|m| app.project.media(m)).map(|m| m.has_video).unwrap_or(false);
+    if is_video_media {
+        let n = app.project.clip(id).map(|c| c.trackers.len()).unwrap_or(0);
+        ui.horizontal(|ui| {
+            if ui.button("🎯 Track motion…").on_hover_text("Motion Tracker: follow a point, attach graphics, stabilize").clicked() {
+                app.tracker.open = true;
+            }
+            if n > 0 {
+                ui.label(RichText::new(format!("{n} tracker(s)")).small().color(theme::text_dim()));
+            }
+        });
+    }
+    // this clip hidden as the track matte of the clip below it
+    let owners: Vec<Id> = app.project.clip(id).map(|c| {
+        let vids: Vec<Id> = app.project.video_tracks().map(|t| t.id).collect();
+        match vids.iter().position(|&t| t == c.track).filter(|&i| i > 0) {
+            Some(i) => app.project.clips.iter().filter(|o| o.track == vids[i - 1] && o.matte != MatteMode::None && !o.disabled && o.start < c.end() && c.start < o.end()).map(|o| o.id).collect(),
+            None => vec![],
+        }
+    }).unwrap_or_default();
+    if !owners.is_empty() {
+        egui::Frame::new().fill(Color32::from_rgb(30, 60, 70)).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
+            ui.label(RichText::new("◐ This clip is used as the track matte of the clip on the track below, so it isn't shown itself: it only cuts that clip.").color(Color32::WHITE));
+            if ui.button("Show both clips normally (remove the matte)").clicked() {
+                for o in &owners {
+                    if let Some(oc) = app.project.clip_mut(*o) {
+                        oc.matte = MatteMode::None;
+                    }
+                }
+            }
+        });
+    }
     let Some(c) = app.project.clip_mut(id) else { return res };
     section(ui, "Motion", true, |ui| {
         let t = &mut c.transform;
@@ -232,6 +272,17 @@ fn motion_tab(app: &mut App, ui: &mut egui::Ui, id: Id, local: f64) -> RowResult
                 c.fit = FitMode::Fill;
             }
         });
+    });
+    section(ui, "Motion Path", c.transform.path.is_some(), |ui| {
+        if super::paths::motion_path_editor(ui, &mut c.transform.path, "clip-path", "clip") {
+            res.changed = true;
+        }
+        if c.transform.path.is_some() {
+            ui.horizontal(|ui| {
+                ui.add_space(22.0);
+                ui.label(RichText::new("Position X / Y offset the clip from the path (0, 0 = right on it). The path is shown in the Monitor while the clip is selected.").small().color(theme::text_dim()));
+            });
+        }
     });
     section(ui, "Keyframe Interpolation", false, |ui| {
         ui.label(RichText::new("Applies to every keyframe at the playhead.").small().color(theme::text_dim()));
@@ -316,6 +367,44 @@ fn motion_tab(app: &mut App, ui: &mut egui::Ui, id: Id, local: f64) -> RowResult
             });
         }
     });
+    if matches!(c.source, ClipSource::Media(_)) {
+        let open = c.denoise.is_some() || c.frame_interp != crate::flow::FrameInterp::Nearest;
+        section(ui, "Retiming & Noise Reduction", open, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(22.0);
+                ui.add_sized([96.0, 18.0], egui::Label::new("In-between frames"));
+                egui::ComboBox::from_id_salt("finterp").selected_text(c.frame_interp.label()).width(210.0).show_ui(ui, |ui| {
+                    for f in crate::flow::FrameInterp::ALL {
+                        ui.selectable_value(&mut c.frame_interp, f, f.label());
+                    }
+                });
+            });
+            if c.frame_interp == crate::flow::FrameInterp::OpticalFlow {
+                ui.label(RichText::new("Optical flow builds new frames from motion vectors — smooth slow motion at any speed (set the speed below 100 %). Slower to render.").small().color(theme::text_dim()));
+            }
+            let mut dn = c.denoise.is_some();
+            ui.horizontal(|ui| {
+                ui.add_space(22.0);
+                if ui.checkbox(&mut dn, "Video noise reduction").on_hover_text("Temporal + spatial denoiser for low-light and high-ISO footage").changed() {
+                    c.denoise = if dn { Some(crate::flow::Denoise::default()) } else { None };
+                }
+            });
+            if let Some(d) = c.denoise.as_mut() {
+                slider_row(ui, "Temporal", &mut d.temporal, 0.0..=100.0, " %");
+                slider_row(ui, "Spatial", &mut d.spatial, 0.0..=100.0, " %");
+                slider_row(ui, "Keep detail", &mut d.detail, 0.0..=100.0, " %");
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.add_sized([96.0, 18.0], egui::Label::new("Frames each side"));
+                    ui.add(egui::Slider::new(&mut d.radius, 1..=2));
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.checkbox(&mut d.motion_comp, "Motion compensation").on_hover_text("Aligns neighbouring frames with optical flow first: no ghosting on moving subjects");
+                });
+            }
+        });
+    }
     section(ui, "Track Matte & Motion Blur", false, |ui| {
         ui.horizontal(|ui| {
             ui.add_space(22.0);
@@ -350,6 +439,13 @@ fn motion_tab(app: &mut App, ui: &mut egui::Ui, id: Id, local: f64) -> RowResult
         slider_row(ui, "Right", &mut c.crop.right, 0.0..=100.0, " %");
         slider_row(ui, "Top", &mut c.crop.top, 0.0..=100.0, " %");
         slider_row(ui, "Bottom", &mut c.crop.bottom, 0.0..=100.0, " %");
+        ui.horizontal(|ui| {
+            ui.add_space(22.0);
+            ui.checkbox(&mut c.crop.recenter, "Recenter after cropping").on_hover_text("Moves what's left after cropping to where the picture's centre was (and rotates / scales around it)");
+            if ui.add_enabled(!c.crop.is_none(), egui::Button::new("Reset crop").small()).clicked() {
+                c.crop = Crop { recenter: c.crop.recenter, ..Default::default() };
+            }
+        });
     });
     res
 }
@@ -373,6 +469,15 @@ fn effects_tab(app: &mut App, ui: &mut egui::Ui, id: Id, local: f64) -> RowResul
         if ui.button("Browse effects…").clicked() {
             app.room = super::Room::Effects;
         }
+        if ui.button("✏ Effects Creator").on_hover_text("Edit this clip's effect chain as a reusable preset").clicked() {
+            if let Some(c) = app.project.clip(id) {
+                if !c.effects.is_empty() {
+                    app.fxcreator.chain = c.effects.clone();
+                    app.fxcreator.editing = None;
+                }
+            }
+            app.fxcreator.open = true;
+        }
     });
     if let Some(k) = add {
         app.apply_effect(k, Some(id));
@@ -384,10 +489,15 @@ fn effects_tab(app: &mut App, ui: &mut egui::Ui, id: Id, local: f64) -> RowResul
         return res;
     }
     effect_stack(ui, &mut c.effects, local, &mut res);
+    if let Some(i) = res.open_graph.take() {
+        if let Some(g) = c.effects.get(i).and_then(|e| e.graph.clone()) {
+            app.fxcreator.open_graph(g, Some((id, i)));
+        }
+    }
     res
 }
 
-fn add_effect_menu(ui: &mut egui::Ui) -> Option<EffectKind> {
+pub(super) fn add_effect_menu(ui: &mut egui::Ui) -> Option<EffectKind> {
     let mut add = None;
     ui.menu_button(RichText::new("➕ Add Effect").strong(), |ui| {
         for cat in EffectCategory::ALL {
@@ -405,7 +515,7 @@ fn add_effect_menu(ui: &mut egui::Ui) -> Option<EffectKind> {
 }
 
 /// Effect cards with parameters, mix and mask. Used for clips and tracks.
-fn effect_stack(ui: &mut egui::Ui, effects: &mut Vec<Effect>, local: f64, res: &mut RowResult) {
+pub(super) fn effect_stack(ui: &mut egui::Ui, effects: &mut Vec<Effect>, local: f64, res: &mut RowResult) {
     let mut remove = None;
     let mut swap: Option<(usize, usize)> = None;
     let n = effects.len();
@@ -413,7 +523,7 @@ fn effect_stack(ui: &mut egui::Ui, effects: &mut Vec<Effect>, local: f64, res: &
         egui::Frame::new().fill(theme::bg2()).corner_radius(6).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut e.enabled, "");
-                let title = RichText::new(e.kind.label()).strong().color(if e.enabled { Color32::WHITE } else { theme::text_dim() });
+                let title = RichText::new(e.title()).strong().color(if e.enabled { Color32::WHITE } else { theme::text_dim() });
                 ui.label(title).on_hover_text(e.kind.description());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("✖").on_hover_text("Remove").clicked() {
@@ -434,13 +544,28 @@ fn effect_stack(ui: &mut egui::Ui, effects: &mut Vec<Effect>, local: f64, res: &
             });
             let defs = e.kind.params();
             match e.kind {
+                EffectKind::NodeGraph => {
+                    let n = e.graph.as_ref().map(|g| g.nodes.len()).unwrap_or(0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        ui.label(RichText::new(format!("{n} nodes")).color(theme::text_dim()));
+                        if ui.button("🔀 Edit node graph…").clicked() {
+                            res.open_graph = Some(i);
+                        }
+                    });
+                }
                 EffectKind::ColorWheels => res.merge(super::designers::color_wheels(ui, e, local)),
+                EffectKind::OfxPlugin => res.merge(super::plugins::ofx_params(ui, e, local, i)),
                 EffectKind::Lut => {
                     super::designers::lut_picker(ui, e);
                     res.merge(anim_row(ui, defs[0].name, &mut e.params[0], local, defs[0].min..=defs[0].max, 0.5, " %"));
                 }
                 _ => {
                     for (pi, d) in defs.iter().enumerate() {
+                        if let Some(ch) = e.kind.choices(pi) {
+                            res.merge(super::widgets::choice_row(ui, d.name, &mut e.params[pi], local, ch, ("fxch", i, pi)));
+                            continue;
+                        }
                         let speed = ((d.max - d.min) / 300.0).max(0.01);
                         res.merge(anim_row(ui, d.name, &mut e.params[pi], local, d.min..=d.max, speed, ""));
                     }
@@ -514,6 +639,10 @@ fn audio_presets() -> Vec<(&'static str, Vec<AudioFx>)> {
             "🎤 Podcast voice",
             vec![mk(AudioFxKind::HighPass, &[90.0]), mk(AudioFxKind::VoiceEnhance, &[70.0]), mk(AudioFxKind::Compressor, &[-20.0, 3.5, 8.0, 160.0, 5.0]), mk(AudioFxKind::Limiter, &[-1.0, 80.0])],
         ),
+        ("🩹 Dialogue repair (full)", vec![mk(AudioFxKind::HighPass, &[80.0]), mk(AudioFxKind::DeHum, &[]), mk(AudioFxKind::DeClick, &[]), mk(AudioFxKind::DeNoise, &[]), mk(AudioFxKind::DeReverb, &[40.0]), mk(AudioFxKind::DeEss, &[])]),
+        ("🎙 Voice isolate (noisy location)", vec![mk(AudioFxKind::HighPass, &[100.0]), mk(AudioFxKind::DeNoise, &[24.0, 9.0, 60.0]), mk(AudioFxKind::VoiceEnhance, &[50.0])]),
+        ("🔌 Remove hum + hiss", vec![mk(AudioFxKind::DeHum, &[]), mk(AudioFxKind::DeNoise, &[])]),
+        ("📢 Fix clipped recording", vec![mk(AudioFxKind::DeClip, &[]), mk(AudioFxKind::Limiter, &[-1.0, 80.0])]),
         ("✨ Clean background noise", vec![mk(AudioFxKind::HighPass, &[120.0]), mk(AudioFxKind::NoiseGate, &[-48.0, 150.0])]),
         ("🎵 Music bed (under voice)", vec![mk(AudioFxKind::Equalizer, &[0.0, -4.0, 2500.0, -2.0]), mk(AudioFxKind::Gain, &[-8.0])]),
         ("🎼 Big hall", vec![mk(AudioFxKind::Reverb, &[90.0, 30.0, 45.0])]),
@@ -527,7 +656,16 @@ fn audio_presets() -> Vec<(&'static str, Vec<AudioFx>)> {
 fn audio_fx_stack(ui: &mut egui::Ui, fxs: &mut Vec<AudioFx>, salt: &str) {
     ui.horizontal(|ui| {
         ui.menu_button(RichText::new("➕ Add Audio Effect").strong(), |ui| {
-            for k in AudioFxKind::ALL {
+            for k in AudioFxKind::ALL.iter().copied().filter(|k| !k.is_repair()) {
+                if ui.button(k.label()).on_hover_text(k.description()).clicked() {
+                    fxs.push(AudioFx::new(k));
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button(RichText::new("🩹 Repair").strong(), |ui| {
+            ui.label(RichText::new("Dialogue repair").small().color(theme::text_dim()));
+            for k in AudioFxKind::ALL.iter().copied().filter(|k| k.is_repair()) {
                 if ui.button(k.label()).on_hover_text(k.description()).clicked() {
                     fxs.push(AudioFx::new(k));
                     ui.close();
@@ -700,6 +838,35 @@ fn audio_tab(app: &mut App, ui: &mut egui::Ui, id: Id, local: f64) -> RowResult 
             }
         });
     });
+    section(ui, "Pitch", c.audio.pitch != 0.0 || (c.speed - 1.0).abs() > 1e-4, |ui| {
+        let mut semis = c.audio.pitch.trunc();
+        let mut cents = ((c.audio.pitch - semis) * 100.0).round();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.add_space(22.0);
+            ui.add_sized([96.0, 18.0], egui::Label::new("Semitones"));
+            changed |= ui.add(egui::Slider::new(&mut semis, -24.0..=24.0).step_by(1.0).suffix(" st")).on_hover_text("12 semitones = one octave; the speed doesn't change").changed();
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(22.0);
+            ui.add_sized([96.0, 18.0], egui::Label::new("Fine tune"));
+            changed |= ui.add(egui::Slider::new(&mut cents, -100.0..=100.0).step_by(1.0).suffix(" cents")).changed();
+        });
+        if changed {
+            c.audio.pitch = semis + cents / 100.0;
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(22.0);
+            ui.checkbox(&mut c.audio.keep_pitch, "Keep pitch when the speed changes").on_hover_text("Off: faster clips sound higher and slower ones deeper, like a tape");
+            if c.audio.pitch != 0.0 && ui.small_button("Reset").clicked() {
+                c.audio.pitch = 0.0;
+            }
+        });
+        if (c.speed - 1.0).abs() > 1e-4 {
+            let note = if c.audio.keep_pitch { format!("Speed {:.0} %: pitch corrected", c.speed * 100.0) } else { format!("Speed {:.0} %: pitch follows the speed ({:+.1} st)", c.speed * 100.0, 12.0 * (c.speed as f32).log2()) };
+            ui.label(RichText::new(note).small().color(theme::text_dim()));
+        }
+    });
     section(ui, "Fades", true, |ui| {
         let max = c.duration / 2.0;
         ui.horizontal(|ui| {
@@ -836,9 +1003,48 @@ fn source_tab(app: &mut App, ui: &mut egui::Ui, id: Id) {
                     slider_row(ui, "Distance", &mut t.shadow_offset, 0.0..=60.0, " px");
                     slider_row(ui, "Blur", &mut t.shadow_blur, 0.0..=60.0, " px");
                 }
-                color_row(ui, "Box color", &mut t.box_color);
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.add_sized([96.0, 18.0], egui::Label::new("Box shape"));
+                    egui::ComboBox::from_id_salt("tbox").selected_text(t.box_shape.label()).height(420.0).show_ui(ui, |ui| {
+                        for s in crate::model::BoxShape::ALL {
+                            if ui.selectable_value(&mut t.box_shape, s, s.label()).clicked() {
+                                if t.box_color[3] <= 0.0 && s != crate::model::BoxShape::Custom {
+                                    t.box_color = [0.08, 0.35, 0.8, 0.9];
+                                }
+                                if s == crate::model::BoxShape::Custom && t.box_image.is_none() {
+                                    pick_box_image(t);
+                                }
+                            }
+                        }
+                    });
+                });
+                if t.box_shape == crate::model::BoxShape::Custom {
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        ui.add_sized([96.0, 18.0], egui::Label::new("Picture"));
+                        let name = t.box_image.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "none".into());
+                        if ui.button(format!("📂 {name}")).on_hover_text("PNG, JPG, WebP or SVG (a banner, a brush stroke, a sticker…)").clicked() {
+                            pick_box_image(t);
+                        }
+                    });
+                    slider_row(ui, "Keep ends", &mut t.box_slice, 0.0..=49.0, " %");
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        ui.label(RichText::new("Box color tints the picture; make it transparent to keep the picture's colours.").small().color(theme::text_dim()));
+                    });
+                }
+                color_row(ui, if t.box_shape == crate::model::BoxShape::Custom { "Tint" } else { "Box color" }, &mut t.box_color);
                 slider_row(ui, "Box padding", &mut t.box_padding, 0.0..=120.0, " px");
-                slider_row(ui, "Box corners", &mut t.box_radius, 0.0..=200.0, " px");
+                if !matches!(t.box_shape, crate::model::BoxShape::Pill | crate::model::BoxShape::Ellipse | crate::model::BoxShape::Hexagon | crate::model::BoxShape::Arrow | crate::model::BoxShape::Ribbon | crate::model::BoxShape::Burst | crate::model::BoxShape::Shout) {
+                    slider_row(ui, "Box corners", &mut t.box_radius, 0.0..=200.0, " px");
+                }
+                if t.box_shape != crate::model::BoxShape::Custom {
+                    slider_row(ui, "Border", &mut t.box_border, 0.0..=30.0, " px");
+                    if t.box_border > 0.0 {
+                        color_row(ui, "Border color", &mut t.box_border_color);
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.add_space(22.0);
                     ui.checkbox(&mut t.box_full_width, "Full-width bar");
@@ -871,6 +1077,10 @@ fn source_tab(app: &mut App, ui: &mut egui::Ui, id: Id) {
                 if slider_row(ui, "In/Out length", &mut ad, 0.05..=5.0, " s") {
                     t.anim_duration = ad as f64;
                 }
+                ui.horizontal(|ui| {
+                    ui.add_sized([96.0, 18.0], egui::Label::new("Speed")).on_hover_text("How the in/out animations speed up and slow down. “Animation's own” keeps each one's built-in curve (a pop overshoots, a drop bounces).");
+                    super::widgets::curve_combo_opt(ui, "tanim_ease", &mut t.anim_ease, "Animation's own", 150.0);
+                });
             });
         }
         ClipSource::Color(col) => {
@@ -924,6 +1134,17 @@ fn source_tab(app: &mut App, ui: &mut egui::Ui, id: Id) {
                 app.playhead = c.start + j;
             }
         }
+        ClipSource::MotionGraphic(mg) => {
+            let local = (app.playhead - c.start).clamp(0.0, c.duration);
+            if ui.button("🎬 Open in Motion Designer").clicked() {
+                app.mdesigner.mg = mg.clone();
+                app.mdesigner.open = true;
+            }
+            let r = super::motion_designer::motion_editor(ui, mg, local, &mut app.mdesigner.layer, &mut app.config.motion_templates);
+            if let Some(j) = r.jump {
+                app.playhead = c.start + j;
+            }
+        }
     }
 }
 
@@ -952,6 +1173,9 @@ fn transition_panel(app: &mut App, ui: &mut egui::Ui, cid: Id, is_in: bool) {
         ui.end_row();
         ui.label("Edge softness");
         changed |= ui.add(egui::Slider::new(&mut tr.softness, 0.0..=1.0)).changed();
+        ui.end_row();
+        ui.label("Speed").on_hover_text("How the transition speeds up and slows down");
+        changed |= super::widgets::curve_combo(ui, "tr-ease", &mut tr.ease, 150.0);
         ui.end_row();
     });
     if changed {
@@ -1018,6 +1242,29 @@ fn project_panel(app: &mut App, ui: &mut egui::Ui) {
     if ui.button("⚙ Project Settings…").clicked() {
         app.dialogs.settings = true;
     }
+    ui.add_space(12.0);
+    ui.label(RichText::new("Create").strong());
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("🎬 Motion").on_hover_text("Motion Designer").clicked() {
+            app.mdesigner.open = true;
+        }
+        if ui.button("⚡ Stinger").on_hover_text("Stinger Creator").clicked() {
+            app.tcreator.open_stinger();
+        }
+        if ui.button("🔀 Transition").on_hover_text("Transition Creator").clicked() {
+            app.tcreator.open = true;
+            app.tcreator.editing = None;
+        }
+        if ui.button("✏ Effect").on_hover_text("Effects Creator").clicked() {
+            app.fxcreator.open = true;
+        }
+        if ui.button("🌈 LUT").on_hover_text("LUT Creator").clicked() {
+            app.lut.open = true;
+        }
+        if ui.button("💫 Particles").on_hover_text("Particle Creator").clicked() {
+            app.pcreator.open = true;
+        }
+    });
     ui.add_space(16.0);
     ui.label(RichText::new("Getting started").strong());
     for tip in [
@@ -1045,5 +1292,13 @@ fn project_panel(app: &mut App, ui: &mut egui::Ui) {
                 });
             }
         });
+    }
+}
+
+/// Choose the picture of a custom title box.
+fn pick_box_image(t: &mut crate::model::TitleData) {
+    if let Some(p) = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "svg", "bmp", "tif", "tiff"]).pick_file() {
+        t.box_image = Some(p);
+        t.box_shape = crate::model::BoxShape::Custom;
     }
 }

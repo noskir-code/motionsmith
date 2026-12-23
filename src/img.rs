@@ -8,21 +8,102 @@ use serde::{Deserialize, Serialize};
 
 pub type Px = [f32; 4];
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Img {
     pub w: usize,
     pub h: usize,
     pub px: Vec<Px>,
 }
 
+// ---------------------------------------------------------------- buffer pool
+//
+// A frame makes and drops many full-size images (layers, effect passes,
+// transitions). Their pixel buffers go back to a pool when an image is
+// dropped and the next image of that size reuses one, so playback doesn't
+// ask the system for (and fault in) fresh memory every frame.
+
+/// Buffers smaller than this (in pixels) aren't worth pooling.
+const POOL_MIN: usize = 64 * 1024;
+/// Most memory the pool keeps, in pixels (16 bytes each): 1 GB.
+const POOL_MAX_PX: usize = 64 * 1024 * 1024;
+
+struct Pool {
+    bufs: Vec<Vec<Px>>,
+    px: usize,
+}
+
+static POOL: parking_lot::Mutex<Pool> = parking_lot::Mutex::new(Pool { bufs: Vec::new(), px: 0 });
+
+/// A buffer of exactly `n` pixels, reused when one of that size is free.
+fn take(n: usize) -> Option<Vec<Px>> {
+    if n < POOL_MIN {
+        return None;
+    }
+    let mut p = POOL.lock();
+    let i = p.bufs.iter().rposition(|b| b.len() == n)?;
+    let b = p.bufs.swap_remove(i);
+    p.px -= b.len();
+    Some(b)
+}
+
+fn give(b: Vec<Px>) {
+    let n = b.len();
+    if n < POOL_MIN || b.capacity() != n {
+        return;
+    }
+    let mut p = POOL.lock();
+    // keep the newest; drop the oldest when full
+    while p.px + n > POOL_MAX_PX && !p.bufs.is_empty() {
+        let old = p.bufs.remove(0);
+        p.px -= old.len();
+    }
+    if n <= POOL_MAX_PX {
+        p.px += n;
+        p.bufs.push(b);
+    }
+}
+
+impl Drop for Img {
+    fn drop(&mut self) {
+        give(std::mem::take(&mut self.px));
+    }
+}
+
+impl Clone for Img {
+    fn clone(&self) -> Self {
+        let px = match take(self.px.len()) {
+            Some(mut b) => {
+                b.copy_from_slice(&self.px);
+                b
+            }
+            None => self.px.clone(),
+        };
+        Self { w: self.w, h: self.h, px }
+    }
+}
+
 impl Img {
     pub fn new(w: usize, h: usize) -> Self {
-        Self { w, h, px: vec![[0.0; 4]; w * h] }
+        Self::filled_premul(w, h, [0.0; 4])
     }
 
     pub fn filled(w: usize, h: usize, c: Px) -> Self {
-        let c = premul(c);
-        Self { w, h, px: vec![c; w * h] }
+        Self::filled_premul(w, h, premul(c))
+    }
+
+    fn filled_premul(w: usize, h: usize, c: Px) -> Self {
+        let px = match take(w * h) {
+            Some(mut b) => {
+                if w * h >= 1 << 18 {
+                    b.par_chunks_mut(1 << 15).for_each(|ch| ch.fill(c));
+                } else {
+                    b.fill(c);
+                }
+                b
+            }
+            None => vec![c; w * h],
+        };
+        Self { w, h, px }
     }
 
     #[cfg(test)]
@@ -139,14 +220,14 @@ impl Img {
         out
     }
 
-    /// Convert to 8-bit premultiplied RGBA composited over opaque black
-    /// (what gets encoded).
-    pub fn to_rgb8_over_black(&self, out: &mut Vec<u8>) {
-        out.resize(self.w * self.h * 3, 0);
-        out.par_chunks_mut(3).zip(self.px.par_iter()).for_each(|(o, p)| {
+    /// The picture over black as RGB0 bytes (4 a pixel; the 4th is unused).
+    pub fn to_rgb0_over_black(&self, out: &mut Vec<u8>) {
+        out.resize(self.w * self.h * 4, 0);
+        out.par_chunks_mut(4).zip(self.px.par_iter()).for_each(|(o, p)| {
             o[0] = to8(p[0]);
             o[1] = to8(p[1]);
             o[2] = to8(p[2]);
+            o[3] = 255;
         });
     }
 
@@ -213,7 +294,7 @@ pub fn gaussian_blur(img: &mut Img, sigma_x: f32, sigma_y: f32) {
     }
 }
 
-fn boxes_for_gauss(sigma: f32) -> [usize; 3] {
+pub(crate) fn boxes_for_gauss(sigma: f32) -> [usize; 3] {
     let n = 3.0;
     let w_ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
     let mut wl = w_ideal.floor() as i32;

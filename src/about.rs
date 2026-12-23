@@ -37,7 +37,7 @@ pub fn parse(src: &str) -> About {
         }
     }
     if a.name.is_empty() {
-        a.name = "MotionSmith".into();
+        a.name = "Motionsmith".into();
     }
     if a.version.is_empty() {
         a.version = env!("CARGO_PKG_VERSION").into();

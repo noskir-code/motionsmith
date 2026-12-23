@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -95,6 +95,16 @@ impl Format {
         }
     }
 
+    /// Subtitle codec this container stores (None = can't hold subtitles).
+    pub fn subtitle_codec(self) -> Option<&'static str> {
+        match self {
+            Format::Mp4H264 | Format::Mp4H265 | Format::Mp4Av1 | Format::MovProRes => Some("mov_text"),
+            Format::MkvLossless => Some("srt"),
+            Format::WebmVp9 => Some("webvtt"),
+            _ => None,
+        }
+    }
+
     pub fn has_video(self) -> bool {
         !matches!(self, Format::M4a | Format::Mp3 | Format::Wav | Format::Flac)
     }
@@ -158,7 +168,13 @@ pub struct ExportSettings {
     pub height: u32,
     pub quality: Quality,
     pub range: (f64, f64),
-    pub hw_accel: bool,
+    /// Hardware encoder for H.264 / H.265 / AV1 (`Off` = software).
+    pub hw: crate::hwaccel::HwEncoder,
+    /// Embed the project's subtitle tracks as selectable streams.
+    pub embed_subs: bool,
+    /// Also write `name.<lang>.srt` next to the video (VLC loads these
+    /// automatically; YouTube takes them as caption uploads).
+    pub sidecar_subs: bool,
 }
 
 #[derive(Clone, Default)]
@@ -171,6 +187,8 @@ pub struct Status {
     pub preview: Option<(usize, usize, Arc<Vec<u8>>)>,
     pub elapsed: f64,
     pub output: Option<PathBuf>,
+    /// The last frames were put together on the GPU.
+    pub gpu: bool,
 }
 
 pub struct ExportJob {
@@ -190,13 +208,13 @@ impl ExportJob {
 
 pub fn ffmpeg_available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
-    *OK.get_or_init(|| Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok())
+    *OK.get_or_init(|| crate::platform::ffmpeg().arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok())
 }
 
 pub fn has_encoder(name: &str) -> bool {
     static LIST: OnceLock<String> = OnceLock::new();
     let list = LIST.get_or_init(|| {
-        Command::new("ffmpeg")
+        crate::platform::ffmpeg()
             .args(["-hide_banner", "-encoders"])
             .stderr(Stdio::null())
             .output()
@@ -206,13 +224,32 @@ pub fn has_encoder(name: &str) -> bool {
     list.lines().any(|l| l.split_whitespace().nth(1) == Some(name))
 }
 
+/// The hardware encoder an export will really use (`None` = software).
+pub fn hw_encoder_for(s: &ExportSettings) -> Option<crate::hwaccel::EncArgs> {
+    use crate::hwaccel::{Codec, resolve};
+    let c = match s.format {
+        Format::Mp4H264 => Codec::H264,
+        Format::Mp4H265 => Codec::Hevc,
+        Format::Mp4Av1 => Codec::Av1,
+        _ => return None,
+    };
+    // hardware encoders share one quantiser scale across codecs
+    crate::hwaccel::args(resolve(s.hw, c)?, c, s.quality.crf(Format::Mp4H264))
+}
+
 fn video_args(s: &ExportSettings) -> Vec<String> {
+    if let Some(a) = hw_encoder_for(s) {
+        let mut v = a.global;
+        if let Some(f) = a.filter {
+            v.extend(["-vf".to_string(), f]);
+        }
+        v.extend(a.codec);
+        return v;
+    }
     let crf = s.quality.crf(s.format).to_string();
     let v: Vec<&str> = match s.format {
         Format::Mp4H264 => {
-            if s.hw_accel && has_encoder("h264_vaapi") {
-                vec!["-vaapi_device", "/dev/dri/renderD128", "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "REPLACE_CRF"]
-            } else if has_encoder("libx264") {
+            if has_encoder("libx264") {
                 vec!["-c:v", "libx264", "-preset", "medium", "-crf", "REPLACE_CRF", "-pix_fmt", "yuv420p"]
             } else if has_encoder("libopenh264") {
                 vec!["-c:v", "libopenh264", "-b:v", "12M", "-pix_fmt", "yuv420p"]
@@ -220,13 +257,7 @@ fn video_args(s: &ExportSettings) -> Vec<String> {
                 vec!["-c:v", "mpeg4", "-q:v", "3", "-pix_fmt", "yuv420p"]
             }
         }
-        Format::Mp4H265 => {
-            if s.hw_accel && has_encoder("hevc_vaapi") {
-                vec!["-vaapi_device", "/dev/dri/renderD128", "-vf", "format=nv12,hwupload", "-c:v", "hevc_vaapi", "-qp", "REPLACE_CRF", "-tag:v", "hvc1"]
-            } else {
-                vec!["-c:v", "libx265", "-preset", "medium", "-crf", "REPLACE_CRF", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]
-            }
-        }
+        Format::Mp4H265 => vec!["-c:v", "libx265", "-preset", "medium", "-crf", "REPLACE_CRF", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"],
         Format::Mp4Av1 => {
             if has_encoder("libsvtav1") {
                 vec!["-c:v", "libsvtav1", "-preset", "8", "-crf", "REPLACE_CRF", "-pix_fmt", "yuv420p"]
@@ -281,7 +312,9 @@ fn write_wav_f32(path: &Path, data: &[f32], rate: u32) -> Result<()> {
     Ok(())
 }
 
-pub fn start(project: Arc<Project>, audio: AudioMap, settings: ExportSettings) -> ExportJob {
+/// Export on a thread. With `gpu`, frames are put together on the graphics
+/// card (as in GPU playback), and on the CPU only when a frame needs it.
+pub fn start(project: Arc<Project>, audio: AudioMap, settings: ExportSettings, gpu: Option<crate::gpu::GpuContext>) -> ExportJob {
     let status = Arc::new(Mutex::new(Status { stage: "Preparing…".into(), ..Default::default() }));
     let cancel = Arc::new(AtomicBool::new(false));
     let job = ExportJob { status: status.clone(), cancel: cancel.clone(), started: Instant::now() };
@@ -289,7 +322,7 @@ pub fn start(project: Arc<Project>, audio: AudioMap, settings: ExportSettings) -
         .name("export".into())
         .spawn(move || {
             let t0 = Instant::now();
-            let res = run(&project, &audio, &settings, &status, &cancel, t0);
+            let res = run(&project, &audio, &settings, gpu, &status, &cancel, t0);
             let mut st = status.lock();
             st.elapsed = t0.elapsed().as_secs_f64();
             st.done = true;
@@ -316,6 +349,7 @@ fn run(
     p: &Project,
     audio: &AudioMap,
     s: &ExportSettings,
+    gpu: Option<crate::gpu::GpuContext>,
     status: &Mutex<Status>,
     cancel: &AtomicBool,
     t0: Instant,
@@ -351,20 +385,47 @@ fn run(
     }
     let _cleanup = TempFile(wav.clone());
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = crate::platform::ffmpeg();
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
     let (w, h) = (s.width.max(2) & !1, s.height.max(2) & !1);
     let fps = format!("{}/{}", p.settings.fps_num, p.settings.fps_den.max(1));
     if s.format.has_video() {
-        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{w}x{h}"), "-r", &fps, "-i", "-"]);
+        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb0", "-s", &format!("{w}x{h}"), "-r", &fps, "-i", "-"]);
     }
     if need_audio {
         cmd.arg("-i").arg(&wav);
+    }
+    // subtitle tracks → temporary .srt inputs
+    let subs: Vec<(&crate::subtitles::SubtitleTrack, Vec<crate::subtitles::Cue>)> =
+        p.subtitles.iter().filter(|t| t.export).map(|t| (t, t.range(start, end))).filter(|(_, c)| !c.is_empty()).collect();
+    let sub_codec = s.format.subtitle_codec().filter(|_| s.embed_subs && !subs.is_empty());
+    let mut _sub_files = Vec::new();
+    if sub_codec.is_some() {
+        for (i, (_, cues)) in subs.iter().enumerate() {
+            let f = tmp_dir.join(format!("motionsmith-{}-{}-{i}.srt", std::process::id(), t0.elapsed().as_nanos()));
+            std::fs::write(&f, crate::subtitles::to_srt(cues)).context("writing temporary subtitles")?;
+            cmd.args(["-f", "srt", "-i"]).arg(&f);
+            _sub_files.push(TempFile(f));
+        }
     }
     if s.format.has_video() {
         cmd.args(["-map", "0:v"]);
         if need_audio {
             cmd.args(["-map", "1:a"]);
+        }
+        if let Some(codec) = sub_codec {
+            let first = 1 + need_audio as usize;
+            for (i, (tr, _)) in subs.iter().enumerate() {
+                cmd.args(["-map", &format!("{}:s", first + i)]);
+                // Matroska (MKV / WebM) keeps regional tags (fr-CA, en-GB) as
+                // BCP-47; MP4 / MOV only hold the 3-letter language.
+                let lang = if codec != "mov_text" && tr.language.contains('-') { tr.language.clone() } else { crate::subtitles::lang3(&tr.language).to_string() };
+                cmd.arg(format!("-metadata:s:s:{i}")).arg(format!("language={lang}"));
+                cmd.arg(format!("-metadata:s:s:{i}")).arg(format!("title={}", tr.title()));
+                // MP4/MOV players show the handler name as the track title.
+                cmd.arg(format!("-metadata:s:s:{i}")).arg(format!("handler_name={}", tr.title()));
+            }
+            cmd.args(["-c:s", codec]);
         }
         cmd.args(video_args(s));
     }
@@ -374,6 +435,8 @@ fn run(
     if matches!(s.format, Format::Mp4H264 | Format::Mp4H265 | Format::Mp4Av1 | Format::M4a) {
         cmd.args(["-movflags", "+faststart"]);
     }
+    // encoder threads follow the CPU limit
+    cmd.args(["-threads", &crate::cpu::threads().to_string()]);
     let out_path = if s.format == Format::PngSequence {
         let stem = s.path.with_extension("");
         PathBuf::from(format!("{}_%05d.png", stem.display()))
@@ -402,6 +465,9 @@ fn run(
             st.stage = "Rendering video…".into();
         }
         let mut renderer = Renderer::new();
+        let mut comp = gpu.as_ref().and_then(|g| g.compositor());
+        // the GPU converts video frames from YUV itself
+        renderer.yuv_sources = comp.is_some();
         let mut rgb = Vec::new();
         for f in 0..total {
             if cancel.load(Ordering::Relaxed) {
@@ -411,8 +477,21 @@ fn run(
                 bail!("cancelled");
             }
             let t = start + f as f64 * fd;
-            let img = renderer.render(p, t, w as usize, h as usize);
-            img.to_rgb8_over_black(&mut rgb);
+            // the GPU puts the layers together; the CPU when it can't
+            let on_gpu = comp.as_mut().and_then(|c| {
+                let plan = crate::cpu::limited(|| renderer.plan(p, t, w as usize, h as usize))?;
+                let frame = c.draw(&plan)?;
+                c.read_back_into(&frame, &mut rgb);
+                Some(())
+            });
+            let img = match on_gpu {
+                Some(()) => None,
+                None => {
+                    let img = crate::cpu::limited(|| renderer.render(p, t, w as usize, h as usize));
+                    img.to_rgb0_over_black(&mut rgb);
+                    Some(img)
+                }
+            };
             if let Err(e) = stdin.write_all(&rgb) {
                 drop(stdin);
                 let _ = child.wait();
@@ -423,8 +502,11 @@ fn run(
             st.frame = f + 1;
             st.elapsed = t0.elapsed().as_secs_f64();
             if f % 8 == 0 {
-                let small = preview_of(&img);
-                st.preview = Some(small);
+                st.gpu = img.is_none();
+                st.preview = Some(match &img {
+                    Some(img) => preview_of(img),
+                    None => preview_of_rgb0(&rgb, w as usize, h as usize),
+                });
             }
         }
         drop(stdin);
@@ -437,6 +519,25 @@ fn run(
     if !code.success() {
         bail!("ffmpeg failed ({code}):\n{msg}");
     }
+    if s.sidecar_subs && s.format.has_video() && s.format != Format::PngSequence {
+        write_sidecars(&s.path, &subs)?;
+    }
+    Ok(())
+}
+
+/// `movie.en.srt`, `movie.fr.srt`… next to the video.
+fn write_sidecars(video: &Path, subs: &[(&crate::subtitles::SubtitleTrack, Vec<crate::subtitles::Cue>)]) -> Result<()> {
+    let mut used = std::collections::HashSet::new();
+    for (tr, cues) in subs {
+        let mut tag = tr.language.clone();
+        let mut n = 2;
+        while !used.insert(tag.clone()) {
+            tag = format!("{}.{n}", tr.language);
+            n += 1;
+        }
+        let path = video.with_extension(format!("{tag}.srt"));
+        std::fs::write(&path, crate::subtitles::to_srt(cues)).with_context(|| format!("writing {}", path.display()))?;
+    }
     Ok(())
 }
 
@@ -445,6 +546,22 @@ fn preview_of(img: &Img) -> (usize, usize, Arc<Vec<u8>>) {
     let h = (img.h * w / img.w.max(1)).max(1);
     let small = img.resized(w, h);
     (w, h, Arc::new(small.to_rgba8()))
+}
+
+/// The same small picture from a frame read back from the GPU (RGBX).
+fn preview_of_rgb0(rgb0: &[u8], w: usize, h: usize) -> (usize, usize, Arc<Vec<u8>>) {
+    let pw = 480usize.min(w).max(1);
+    let ph = (h * pw / w.max(1)).max(1);
+    let mut out = Vec::with_capacity(pw * ph * 4);
+    for y in 0..ph {
+        let sy = (y * h / ph).min(h - 1);
+        for x in 0..pw {
+            let sx = (x * w / pw).min(w - 1);
+            let i = (sy * w + sx) * 4;
+            out.extend_from_slice(&[rgb0[i], rgb0[i + 1], rgb0[i + 2], 255]);
+        }
+    }
+    (pw, ph, Arc::new(out))
 }
 
 struct TempFile(PathBuf);
@@ -459,7 +576,7 @@ pub fn save_still(img: &Img, path: &Path) -> Result<()> {
     if !ffmpeg_available() {
         bail!("ffmpeg not found");
     }
-    let mut child = Command::new("ffmpeg")
+    let mut child = crate::platform::ffmpeg()
         .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s"])
         .arg(format!("{}x{}", img.w, img.h))
         .args(["-i", "-", "-frames:v", "1"])
@@ -473,4 +590,107 @@ pub fn save_still(img: &Img, path: &Path) -> Result<()> {
         bail!("{}", String::from_utf8_lossy(&out.stderr));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod sidecar_tests {
+    use crate::subtitles::{Cue, SubtitleTrack};
+
+    #[test]
+    fn sidecars_named_by_language() {
+        let dir = std::env::temp_dir().join(format!("ms-sidecar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("movie.mp4");
+        let cue = vec![Cue { start: 0.0, end: 1.0, text: "Hi".into() }];
+        let (a, b, c) = (SubtitleTrack::new("en"), SubtitleTrack::new("fr"), SubtitleTrack::new("en"));
+        super::write_sidecars(&video, &[(&a, cue.clone()), (&b, cue.clone()), (&c, cue.clone())]).unwrap();
+        for f in ["movie.en.srt", "movie.fr.srt", "movie.en.2.srt"] {
+            let s = std::fs::read_to_string(dir.join(f)).unwrap();
+            assert!(s.contains("00:00:00,000 --> 00:00:01,000"), "{f}: {s}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    use crate::effects::{Effect, EffectKind};
+    use crate::model::{Clip, ClipSource, TrackKind};
+
+    fn decode(path: &Path) -> Vec<u8> {
+        let out = std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(path).args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).output().expect("ffmpeg");
+        out.stdout
+    }
+
+    /// The same project exported with the frames put together on the GPU and
+    /// on the CPU gives the same video.
+    #[test]
+    fn gpu_exports_match_cpu_exports() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let Some(gpu) = crate::gpu::GpuContext::headless() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("export-gpu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mkv");
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=2", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-qp", "0"])
+            .arg(&src)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg could not make the clip");
+        let mut p = Project::default();
+        p.settings.width = 1280;
+        p.settings.height = 720;
+        p.settings.fps_num = 25;
+        p.settings.fps_den = 1;
+        while p.video_tracks().count() < 2 {
+            p.add_track(TrackKind::Video);
+        }
+        let v: Vec<_> = p.video_tracks().map(|t| t.id).collect();
+        let m = crate::media::probe(&src).expect("probed");
+        let mid = m.id;
+        p.media.push(m);
+        let mut c = Clip::new(v[0], "v", ClipSource::Media(mid), 0.0, 2.0);
+        c.transform.rotation = crate::keyframe::Anim::new(3.0);
+        c.effects.push(Effect::new(EffectKind::GaussianBlur));
+        c.effects.push(Effect::new(EffectKind::Vignette));
+        p.clips.push(c);
+        let td = crate::model::TitleData { size: 60.0, animation: crate::model::TextAnimation::None, ..Default::default() };
+        p.clips.push(Clip::new(v[1], "t", ClipSource::Title(td), 0.0, 2.0));
+        let mut outs = vec![];
+        for (name, g) in [("gpu", Some(gpu)), ("cpu", None)] {
+            let path = dir.join(format!("{name}.mkv"));
+            let s = ExportSettings {
+                path: path.clone(),
+                format: Format::MkvLossless,
+                width: 1280,
+                height: 720,
+                quality: Quality::High,
+                range: (0.0, 2.0),
+                hw: crate::hwaccel::HwEncoder::Off,
+                embed_subs: false,
+                sidecar_subs: false,
+            };
+            let status = Mutex::new(Status::default());
+            let t0 = Instant::now();
+            run(&p, &AudioMap::new(), &s, g, &status, &AtomicBool::new(false), t0).expect("exported");
+            let st = status.lock();
+            eprintln!("{name}: {} frames in {:.2} s, last frames on the GPU: {}", st.frame, t0.elapsed().as_secs_f64(), st.gpu);
+            assert_eq!(st.gpu, name == "gpu");
+            outs.push(decode(&path));
+        }
+        let (a, b) = (&outs[0], &outs[1]);
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a.len(), 1280 * 720 * 3 * 50);
+        let worst = a.iter().zip(b).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap();
+        let mean = a.iter().zip(b).map(|(x, y)| (*x as i32 - *y as i32).abs() as f64).sum::<f64>() / a.len() as f64;
+        eprintln!("GPU vs CPU export: mean {mean:.3}, worst {worst}");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(mean < 0.5, "mean {mean}");
+    }
 }

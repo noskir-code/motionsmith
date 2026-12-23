@@ -50,7 +50,11 @@ impl LauncherState {
 
 fn default_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    for d in ["Videos/MotionSmith", "Videos", "Documents"] {
+    // a folder made by versions spelled "MotionSmith" keeps being used
+    if home.join("Videos/MotionSmith").is_dir() {
+        return home.join("Videos/MotionSmith");
+    }
+    for d in ["Videos/Motionsmith", "Videos", "Documents"] {
         let p = home.join(d);
         if p.parent().map(|x| x.is_dir()).unwrap_or(false) {
             return p;
@@ -196,6 +200,8 @@ fn recent(app: &mut App, ui: &mut egui::Ui) {
         .collect();
     let mut open: Option<PathBuf> = None;
     let mut remove: Option<PathBuf> = None;
+    // placeholder thumbnail: the watermark from assets/
+    let placeholder = app.watermark(&ctx);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
@@ -214,7 +220,8 @@ fn recent(app: &mut App, ui: &mut egui::Ui) {
                     let fr = super::library::fit_rect(th, t.aspect_ratio());
                     p.image(t.id(), fr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 } else {
-                    p.text(th.center(), egui::Align2::CENTER_CENTER, "🎬", egui::FontId::proportional(30.0), theme::text_dim());
+                    let fr = super::library::fit_rect(th.shrink(22.0), placeholder.aspect_ratio());
+                    p.image(placeholder.id(), fr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::from_white_alpha(150));
                 }
                 if !exists {
                     p.rect_filled(th, 5.0, Color32::from_rgba_unmultiplied(110, 0, 0, 170));
@@ -241,7 +248,7 @@ fn recent(app: &mut App, ui: &mut egui::Ui) {
                     }
                     if ui.button("Show in folder").clicked() {
                         if let Some(d) = r.path.parent() {
-                            let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(d).spawn();
+                            crate::platform::open_path(d);
                         }
                         ui.close();
                     }

@@ -10,7 +10,10 @@ pub struct ProduceState {
     pub quality: Quality,
     pub res: usize,
     pub range_work: bool,
-    pub hw: bool,
+    /// Hardware encoder; `None` = the default from Preferences.
+    pub hw: Option<crate::hwaccel::HwEncoder>,
+    pub embed_subs: bool,
+    pub sidecar_subs: bool,
     pub path: String,
     pub job: Option<ExportJob>,
     tex: Option<TextureHandle>,
@@ -23,7 +26,9 @@ impl Default for ProduceState {
             quality: Quality::High,
             res: 0,
             range_work: false,
-            hw: false,
+            hw: None,
+            embed_subs: true,
+            sidecar_subs: true,
             path: String::new(),
             job: None,
             tex: None,
@@ -101,9 +106,34 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     });
                     ui.end_row();
                 }
-                if matches!(fmt, Format::Mp4H264 | Format::Mp4H265) {
+                if let Some(codec) = match fmt {
+                    Format::Mp4H264 => Some(crate::hwaccel::Codec::H264),
+                    Format::Mp4H265 => Some(crate::hwaccel::Codec::Hevc),
+                    Format::Mp4Av1 => Some(crate::hwaccel::Codec::Av1),
+                    _ => None,
+                } {
                     ui.label("Hardware encoder");
-                    ui.checkbox(&mut app.produce.hw, "Use VA-API if available");
+                    ui.vertical(|ui| {
+                        let cur = app.produce.hw.unwrap_or(app.config.hw.encoder);
+                        hw_encoder_combo(ui, "prod-hw", codec, cur, |v| app.produce.hw = Some(v));
+                    });
+                    ui.end_row();
+                }
+                let n_subs = app.project.subtitles.iter().filter(|t| t.export && !t.cues.is_empty()).count();
+                if n_subs > 0 && fmt.has_video() && fmt != Format::PngSequence {
+                    ui.label("Subtitles");
+                    ui.vertical(|ui| {
+                        if fmt.subtitle_codec().is_some() {
+                            ui.checkbox(&mut app.produce.embed_subs, format!("Embed {n_subs} subtitle track(s) (selectable in VLC and players)"));
+                        } else {
+                            ui.label(RichText::new("This format can't hold subtitle tracks").small().color(theme::text_dim()));
+                        }
+                        ui.checkbox(&mut app.produce.sidecar_subs, "Also save .srt files next to the video (for YouTube uploads)");
+                        let burned = app.project.subtitles.iter().filter(|t| t.burn_in).count();
+                        if burned > 0 {
+                            ui.label(RichText::new(format!("{burned} track(s) are burned into the picture")).small().color(theme::text_dim()));
+                        }
+                    });
                     ui.end_row();
                 }
                 ui.label("Range");
@@ -187,7 +217,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if st.total > 0 {
             let fps = st.frame as f64 / el.max(0.001);
             let eta = if st.frame > 0 { (st.total - st.frame) as f64 / fps.max(0.001) } else { 0.0 };
-            ui.label(format!("Frame {} / {}  •  {:.1} fps", st.frame, st.total, fps));
+            ui.label(format!("Frame {} / {}  •  {:.1} fps{}", st.frame, st.total, fps, if st.gpu { "  •  composited on the GPU" } else { "" }));
             ui.label(format!("Elapsed {}  •  Remaining {}", hms(el), if st.done { "—".into() } else { hms(eta) }));
         } else {
             ui.label(format!("Elapsed {}", hms(el)));
@@ -221,14 +251,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn open_path(p: &std::path::Path) {
-    let cmd = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(windows) {
-        "explorer"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(cmd).arg(p).spawn();
+    crate::platform::open_path(p);
 }
 
 fn hms(s: f64) -> String {
@@ -278,12 +301,47 @@ fn start_export(app: &mut App) {
         height: h,
         quality: app.produce.quality,
         range: range(app),
-        hw_accel: app.produce.hw,
+        hw: app.produce.hw.unwrap_or(app.config.hw.encoder),
+        embed_subs: app.produce.embed_subs,
+        sidecar_subs: app.produce.sidecar_subs,
     };
     let loading = app.store.map.read().values().any(|d| d.audio_loading);
     if loading {
         app.notify_err("Audio is still being analysed; some audio may be missing from the export.");
     }
     app.produce.tex = None;
-    app.produce.job = Some(export::start(std::sync::Arc::new(app.project.clone()), app.store.snapshot_audio(), settings));
+    // GPU mode: the frames are put together on the graphics card, as in playback
+    let gpu = app.gpu.clone().filter(|_| app.config.hw.gpu_playback);
+    app.produce.job = Some(export::start(std::sync::Arc::new(app.project.clone()), app.store.snapshot_audio(), settings, gpu));
+}
+
+/// Encoder picker: software, Auto, and the hardware encoders that work for
+/// `codec` on this computer, with a note on what Auto / the choice resolves to.
+pub fn hw_encoder_combo(ui: &mut egui::Ui, id: &str, codec: crate::hwaccel::Codec, cur: crate::hwaccel::HwEncoder, mut set: impl FnMut(crate::hwaccel::HwEncoder)) {
+    use crate::hwaccel::{HwEncoder, available, probe_in_background, probed};
+    probe_in_background();
+    let avail = available(codec);
+    egui::ComboBox::from_id_salt(id).width(260.0).selected_text(cur.label()).show_ui(ui, |ui| {
+        for e in HwEncoder::ALL {
+            let ok = matches!(e, HwEncoder::Off | HwEncoder::Auto) || avail.contains(&e);
+            if ui.add_enabled(ok, egui::Button::selectable(cur == e, e.label())).on_disabled_hover_text("Not available on this computer").clicked() {
+                set(e);
+            }
+        }
+    });
+    let note = if !probed() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+        "Checking which hardware encoders work…".to_string()
+    } else {
+        match cur {
+            HwEncoder::Off => "Software encoding: slower, smallest files at a given quality".to_string(),
+            HwEncoder::Auto => match avail.first() {
+                Some(e) => format!("Uses {} (GPU)", e.short()),
+                None => "No hardware encoder for this format here: software is used".to_string(),
+            },
+            e if avail.contains(&e) => format!("Encodes on the GPU with {}", e.short()),
+            e => format!("{} isn't available here: software is used", e.short()),
+        }
+    };
+    ui.label(RichText::new(note).small().color(theme::text_dim()));
 }

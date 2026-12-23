@@ -14,7 +14,7 @@ pub type AudioMap = HashMap<Id, Arc<AudioBuffer>>;
 
 /// Gain envelope of a clip at timeline time `t`, including fades and
 /// transition crossfades. Returns 0 outside the clip's (extended) range.
-fn clip_envelope(p: &Project, c: &Clip, t: f64) -> f32 {
+pub(crate) fn clip_envelope(p: &Project, c: &Clip, t: f64) -> f32 {
     let mut g = 1.0f32;
     let local = t - c.start;
     // crossfade with previous clip (centred on cut)
@@ -71,6 +71,8 @@ fn clip_envelope(p: &Project, c: &Clip, t: f64) -> f32 {
 #[derive(Default)]
 pub struct Mixer {
     states: HashMap<(Id, usize), FxState>,
+    /// Pitch shifters of clips with Pitch / Keep pitch.
+    pitch: HashMap<Id, Box<crate::pitch::PitchShifter>>,
     expect: Option<f64>,
     clip_buf: Vec<f32>,
     track_buf: Vec<f32>,
@@ -85,6 +87,7 @@ impl Mixer {
 
     pub fn reset(&mut self) {
         self.states.clear();
+        self.pitch.clear();
         self.expect = None;
     }
 
@@ -144,7 +147,9 @@ impl Mixer {
                     continue;
                 }
                 any = true;
-                let has_fx = c.audio_fx.iter().any(|f| f.enabled);
+                let ratio = c.pitch_ratio();
+                let shift = (ratio - 1.0).abs() > 1e-4;
+                let has_fx = c.audio_fx.iter().any(|f| f.enabled) || shift;
                 let target: &mut Vec<f32> = if has_fx {
                     clip_buf.fill(0.0);
                     &mut clip_buf
@@ -152,10 +157,12 @@ impl Mixer {
                     &mut track_buf
                 };
                 let br = buf.rate as f64;
+                // look-ahead repair tools delay their output: feed them early
+                let lead = if has_fx { (crate::audio_repair::chain_latency(&c.audio_fx) + if shift { crate::pitch::LATENCY } else { 0 }) as f64 * dt } else { 0.0 };
                 let mut i = 0;
                 while i < frames {
                     let n = BLOCK.min(frames - i);
-                    let tb = t0 + i as f64 * dt;
+                    let tb = t0 + i as f64 * dt + lead;
                     let tm = tb + n as f64 * dt * 0.5;
                     let env = clip_envelope(p, c, tm);
                     if env > 0.0 {
@@ -177,6 +184,9 @@ impl Mixer {
                     i += n;
                 }
                 if has_fx {
+                    if shift {
+                        self.pitch.entry(c.id).or_default().process(&mut clip_buf, ratio, 1.0);
+                    }
                     self.run_chain(c.id, &c.audio_fx, rate, &mut clip_buf);
                     for (d, s) in track_buf.iter_mut().zip(clip_buf.iter()) {
                         *d += *s;
@@ -224,6 +234,12 @@ pub struct Shared {
     pub playing: bool,
     pub start_time: f64,
     pub frames_played: u64,
+    /// When the device last asked for audio and how many frames it took:
+    /// the clock moves smoothly between callbacks instead of in buffer-sized steps.
+    pub last_cb: Option<(Instant, u64)>,
+    /// The playback clock handed to the picture: (when, seconds played, last
+    /// value returned). Follows the wall clock and leans toward the audio clock.
+    pub clock: Option<(Instant, f64, f64)>,
     pub rate: u32,
     pub speed: f64,
     pub started_at: Instant,
@@ -237,6 +253,48 @@ pub struct Shared {
     pub scrub_pos: f64,
     pub scrub_left: usize,
     pub scrub_len: usize,
+    /// Library preview ("audition"): a buffer at the output rate and the next frame.
+    pub audition: Option<(Arc<crate::media::AudioBuffer>, usize)>,
+    /// Timeline audio cache: block keys of the project as it is now…
+    pub cached_keys: Option<Arc<crate::timeline_cache::AudioKeys>>,
+    /// …and the blocks loaded so far (block → key, samples).
+    pub cached_blocks: HashMap<i64, (u64, Arc<Vec<f32>>)>,
+    /// The last buffer came from the cache.
+    pub played_cached: bool,
+}
+
+impl Shared {
+    /// Fill `out` (stereo) from the audio cache, if every sample it needs is
+    /// loaded and still matches the project.
+    fn from_cache(&self, t0: f64, rate: u32, out: &mut [f32]) -> bool {
+        use crate::timeline_cache::{AUDIO_SEG, AudioKeys};
+        let Some(keys) = &self.cached_keys else { return false };
+        if keys.rate != rate || self.speed != 1.0 || t0 < 0.0 {
+            return false;
+        }
+        let frames = out.len() / 2;
+        let t1 = t0 + frames as f64 / rate as f64;
+        let (b0, b1) = (AudioKeys::block_of(t0), AudioKeys::block_of(t1));
+        let ok = (b0..=b1).all(|b| match (self.cached_blocks.get(&b), keys.key(b)) {
+            (Some((k, _)), Some(want)) => *k == want,
+            // past the end of the timeline: silence
+            (None, None) => b > 0,
+            _ => false,
+        });
+        if !ok {
+            return false;
+        }
+        let per = (AUDIO_SEG * rate as f64).round() as i64;
+        let first = (t0 * rate as f64).round() as i64;
+        for i in 0..frames {
+            let n = first + i as i64;
+            let (b, off) = (n.div_euclid(per), n.rem_euclid(per) as usize);
+            let (l, r) = self.cached_blocks.get(&b).and_then(|(_, d)| d.get(off * 2..off * 2 + 2)).map(|v| (v[0], v[1])).unwrap_or((0.0, 0.0));
+            out[i * 2] = l;
+            out[i * 2 + 1] = r;
+        }
+        true
+    }
 }
 
 pub struct AudioEngine {
@@ -244,6 +302,38 @@ pub struct AudioEngine {
     stream: Option<cpal::Stream>,
     pub device_name: String,
     pub error: Option<String>,
+}
+
+/// Seconds of audio played. The device takes audio in buffers (often 10–20 ms),
+/// so `frames_played` jumps a buffer at a time; between callbacks, count on
+/// from the start of the last buffer with the wall clock (at most one buffer),
+/// so the playhead lands on every video frame even at 120 fps. Continuous:
+/// just before a callback it reaches what the callback sets it to.
+fn smooth_clock(frames_played: u64, last_cb: Option<(f64, u64)>, rate: u32) -> f64 {
+    let rate = rate.max(1) as f64;
+    match last_cb {
+        Some((since, n)) => frames_played.saturating_sub(n) as f64 / rate + since.clamp(0.0, n as f64 / rate),
+        None => frames_played as f64 / rate,
+    }
+}
+
+/// The clock the picture follows. The device takes buffers unevenly (two at
+/// once, then a late one), so even the smoothed audio clock jumps by a buffer
+/// now and then, skipping a frame at high frame rates. This one runs on the
+/// wall clock and leans toward the audio clock (time constant 150 ms), and
+/// never goes back unless it is more than 50 ms off, when it snaps to it.
+/// `prev` = (seconds since the last call, clock value then, value returned then);
+/// returns (clock value, value to show).
+fn slew_clock(prev: Option<(f64, f64, f64)>, raw: f64) -> (f64, f64) {
+    let Some((dt, v, out)) = prev else { return (raw, raw) };
+    let predicted = v + dt.max(0.0);
+    let err = raw - predicted;
+    if err.abs() > 0.05 {
+        return (raw, raw);
+    }
+    let k = 1.0 - (-dt.max(0.0) / 0.15).exp();
+    let v = predicted + err * k;
+    (v, v.max(out))
 }
 
 impl AudioEngine {
@@ -254,6 +344,8 @@ impl AudioEngine {
             playing: false,
             start_time: 0.0,
             frames_played: 0,
+            last_cb: None,
+            clock: None,
             rate: 48000,
             speed: 1.0,
             started_at: Instant::now(),
@@ -265,6 +357,10 @@ impl AudioEngine {
             scrub_pos: 0.0,
             scrub_left: 0,
             scrub_len: 0,
+            audition: None,
+            cached_keys: None,
+            cached_blocks: HashMap::new(),
+            played_cached: false,
         }));
         let mut eng = Self { shared, stream: None, device_name: "none".into(), error: None };
         if let Err(e) = eng.open() {
@@ -306,6 +402,33 @@ impl AudioEngine {
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 let frames = data.len() / channels.max(1);
                 let mut s = shared.lock();
+                if !s.playing && s.audition.is_some() {
+                    let g = s.monitor_gain;
+                    let (buf, pos) = s.audition.as_mut().unwrap();
+                    let mut pk = [0f32; 2];
+                    for frame in data.chunks_mut(channels) {
+                        let (l, r) = match buf.data.get(*pos * 2..*pos * 2 + 2) {
+                            Some(v) => (v[0] * g, v[1] * g),
+                            None => (0.0, 0.0),
+                        };
+                        *pos += 1;
+                        pk = [pk[0].max(l.abs()), pk[1].max(r.abs())];
+                        for (c, d) in frame.iter_mut().enumerate() {
+                            let v = match (channels, c) {
+                                (1, _) => (l + r) * 0.5,
+                                (_, 0) => l,
+                                (_, 1) => r,
+                                _ => 0.0,
+                            };
+                            *d = T::from_sample(v);
+                        }
+                    }
+                    if *pos >= buf.frames() {
+                        s.audition = None;
+                    }
+                    s.peak = [pk[0].max(s.peak[0] * 0.85), pk[1].max(s.peak[1] * 0.85)];
+                    return;
+                }
                 if !s.playing && s.scrub_left > 0 {
                     // short "grain" at the scrub position, with a smooth envelope
                     let rate = s.rate;
@@ -356,11 +479,19 @@ impl AudioEngine {
                 let mut buf = std::mem::take(&mut s.mix_buf);
                 buf.resize(frames * 2, 0.0);
                 let shared_state = &mut *s;
-                let (project, audio_map, speed) = (shared_state.project.clone(), &shared_state.audio, shared_state.speed);
-                shared_state.mixer.mix(&project, audio_map, t0, rate, speed, &mut buf);
-                for (id, pk) in shared_state.mixer.track_peaks.iter() {
-                    let e = shared_state.track_peaks.entry(*id).or_insert([0.0; 2]);
-                    *e = [pk[0].max(e[0] * 0.85), pk[1].max(e[1] * 0.85)];
+                // the cached mix when it's there, else mix live
+                shared_state.played_cached = shared_state.from_cache(t0, rate, &mut buf);
+                if shared_state.played_cached {
+                    for v in shared_state.track_peaks.values_mut() {
+                        *v = [v[0] * 0.9, v[1] * 0.9];
+                    }
+                } else {
+                    let (project, audio_map, speed) = (shared_state.project.clone(), &shared_state.audio, shared_state.speed);
+                    shared_state.mixer.mix(&project, audio_map, t0, rate, speed, &mut buf);
+                    for (id, pk) in shared_state.mixer.track_peaks.iter() {
+                        let e = shared_state.track_peaks.entry(*id).or_insert([0.0; 2]);
+                        *e = [pk[0].max(e[0] * 0.85), pk[1].max(e[1] * 0.85)];
+                    }
                 }
                 let mg = shared_state.monitor_gain;
                 for v in buf.iter_mut() {
@@ -384,6 +515,7 @@ impl AudioEngine {
                 }
                 s.peak = [pk[0].max(s.peak[0] * 0.85), pk[1].max(s.peak[1] * 0.85)];
                 s.frames_played += frames as u64;
+                s.last_cb = Some((Instant::now(), frames as u64));
                 s.mix_buf = buf;
             },
             |err: cpal::Error| eprintln!("audio stream error: {err}"),
@@ -398,9 +530,12 @@ impl AudioEngine {
 
     pub fn play(&self, from: f64, speed: f64) {
         let mut s = self.shared.lock();
+        s.audition = None;
         s.mixer.reset();
         s.start_time = from;
         s.frames_played = 0;
+        s.last_cb = None;
+        s.clock = None;
         s.speed = speed;
         s.started_at = Instant::now();
         s.playing = true;
@@ -412,9 +547,13 @@ impl AudioEngine {
 
     /// Current playback position (audio clock, or wall clock without a device).
     pub fn position(&self) -> f64 {
-        let s = self.shared.lock();
+        let mut s = self.shared.lock();
         if self.stream.is_some() {
-            s.start_time + s.frames_played as f64 / s.rate as f64 * s.speed
+            let raw = smooth_clock(s.frames_played, s.last_cb.map(|(at, n)| (at.elapsed().as_secs_f64(), n)), s.rate);
+            let now = Instant::now();
+            let (v, out) = slew_clock(s.clock.map(|(at, v, out)| ((now - at).as_secs_f64(), v, out)), raw);
+            s.clock = Some((now, v, out));
+            s.start_time + out * s.speed
         } else {
             s.start_time + s.started_at.elapsed().as_secs_f64() * s.speed
         }
@@ -448,6 +587,28 @@ impl AudioEngine {
         s.scrub_left = len;
     }
 
+    /// Play a sound outside the project (library preview) from `from` seconds.
+    /// The buffer must be at the output rate (see [`Self::rate`]).
+    pub fn audition(&self, buf: Arc<crate::media::AudioBuffer>, from: f64) {
+        let mut s = self.shared.lock();
+        let pos = (from.max(0.0) * buf.rate as f64) as usize;
+        s.audition = Some((buf, pos));
+    }
+
+    pub fn stop_audition(&self) {
+        self.shared.lock().audition = None;
+    }
+
+    /// Position of the running audition in seconds.
+    pub fn audition_pos(&self) -> Option<f64> {
+        let s = self.shared.lock();
+        s.audition.as_ref().map(|(b, p)| *p as f64 / b.rate.max(1) as f64)
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.shared.lock().rate
+    }
+
     pub fn set_monitor_gain(&self, g: f32) {
         self.shared.lock().monitor_gain = g;
     }
@@ -456,6 +617,73 @@ impl AudioEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_clock_rides_over_uneven_audio_callbacks() {
+        // 512-frame buffers, but the device takes them in bursts (two at once,
+        // then a gap): read at 180 Hz, a 120 fps playhead still shows every frame
+        let (rate, n) = (48_000u32, 512u64);
+        let buf = n as f64 / rate as f64;
+        let mut calls: Vec<f64> = Vec::new();
+        let mut t = 0.0;
+        while t < 4.0 {
+            calls.push(t);
+            if (calls.len() / 7) % 2 == 0 && calls.len() % 7 == 3 {
+                calls.push(t + 0.0003); // a burst
+                t += 2.0 * buf;
+            } else {
+                t += buf;
+            }
+        }
+        let mut clock = None;
+        let mut frames = std::collections::BTreeSet::new();
+        let mut prev_out = 0.0;
+        let mut worst = 0.0f64;
+        for i in 0..(3.5 * 180.0) as usize {
+            let now = i as f64 / 180.0;
+            let done = calls.iter().filter(|c| **c <= now).count() as u64;
+            let last = calls.iter().copied().filter(|c| *c <= now).last().unwrap();
+            let raw = smooth_clock(done * n, Some((now - last, n)), rate);
+            let (v, out) = slew_clock(clock.map(|(at, v, o): (f64, f64, f64)| (now - at, v, o)), raw);
+            clock = Some((now, v, out));
+            assert!(out >= prev_out);
+            prev_out = out;
+            if now > 0.5 {
+                worst = worst.max((out - raw).abs());
+                frames.insert((out * 120.0).floor() as i64);
+            }
+        }
+        let (lo, hi) = (*frames.first().unwrap(), *frames.last().unwrap());
+        assert_eq!(frames.len() as i64, hi - lo + 1, "a 120 fps frame was skipped");
+        assert!(worst < 0.02, "{worst} s away from the audio");
+        // far off (a seek, a stall): snap
+        assert_eq!(slew_clock(Some((0.01, 1.0, 1.0)), 2.0), (2.0, 2.0));
+    }
+
+    #[test]
+    fn playback_clock_is_smooth_between_audio_callbacks() {
+        // 1024-frame buffers at 48 kHz (21 ms): sampled every 2 ms, a 120 fps
+        // playhead must step through every frame, never back and never by two
+        let (rate, n) = (48_000u32, 1024u64);
+        let buf = n as f64 / rate as f64;
+        let mut prev = 0.0;
+        let mut frames = std::collections::BTreeSet::new();
+        for i in 0..2000 {
+            let now = i as f64 * 0.002;
+            let calls = (now / buf).floor() as u64 + 1;
+            let since = now - (calls - 1) as f64 * buf;
+            let t = smooth_clock(calls * n, Some((since, n)), rate);
+            assert!(t >= prev - 1e-9, "clock went back at {now}");
+            assert!((t - now).abs() < 1e-6, "{t} vs {now}");
+            prev = t;
+            frames.insert((t * 120.0).floor() as i64);
+        }
+        let (lo, hi) = (*frames.first().unwrap(), *frames.last().unwrap());
+        assert_eq!(frames.len() as i64, hi - lo + 1, "a 120 fps frame was skipped");
+        // late callback: never more than one buffer past what was played
+        assert!((smooth_clock(2 * n, Some((1.0, n)), rate) - 2.0 * buf).abs() < 1e-9);
+        assert_eq!(smooth_clock(n, None, rate), buf);
+    }
 
     #[test]
     fn mixes_clip_audio_with_gain() {
@@ -488,5 +716,61 @@ mod tests {
         // outside the clip it's silent
         mix(&p, &map, 2.0, 1000, 1.0, &mut out);
         assert_eq!(out[10], 0.0);
+    }
+
+    /// Speed 2× sounds an octave higher unless *Keep pitch* is on; the Pitch
+    /// setting shifts without changing speed. Checked through the real mixer
+    /// (with latency compensation).
+    #[test]
+    fn pitch_and_keep_pitch() {
+        let rate = 48000u32;
+        let mut p = Project::default();
+        let a = p.tracks.iter().find(|t| t.kind == TrackKind::Audio).unwrap().id;
+        let mid = 7;
+        p.media.push(MediaItem {
+            id: mid,
+            path: "t.wav".into(),
+            name: "t".into(),
+            kind: MediaKind::Audio,
+            duration: 8.0,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            has_video: false,
+            has_audio: true,
+            audio_rate: rate,
+            audio_channels: 2,
+            codec: String::new(),
+        });
+        let tone: Vec<f32> = (0..rate as usize * 8).flat_map(|i| {
+            let v = (i as f32 / rate as f32 * 300.0 * std::f32::consts::TAU).sin() * 0.4;
+            [v, v]
+        }).collect();
+        let mut map = AudioMap::new();
+        map.insert(mid, Arc::new(AudioBuffer { rate, data: tone }));
+        let freq = |p: &Project| {
+            let mut m = Mixer::new();
+            let mut out = vec![0.0; rate as usize]; // 0.5 s, mixed in blocks like playback
+            for (i, chunk) in out.chunks_mut(2048).enumerate() {
+                m.mix(p, &map, 1.0 + (i * 1024) as f64 / rate as f64, rate, 1.0, chunk);
+            }
+            let l: Vec<f32> = out.chunks_exact(2).map(|c| c[0]).collect();
+            l.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f32 * rate as f32 / l.len() as f32
+        };
+        let mut c = Clip::new(a, "t", ClipSource::Media(mid), 0.0, 4.0);
+        c.speed = 2.0;
+        c.audio.keep_pitch = false;
+        p.clips = vec![c.clone()];
+        let f = freq(&p);
+        assert!((f - 600.0).abs() < 12.0, "tape-style speed-up: {f}");
+        c.audio.keep_pitch = true;
+        p.clips = vec![c.clone()];
+        let f = freq(&p);
+        assert!((f - 300.0).abs() < 8.0, "pitch kept at 2x: {f}");
+        c.speed = 1.0;
+        c.audio.pitch = -12.0;
+        p.clips = vec![c.clone()];
+        let f = freq(&p);
+        assert!((f - 150.0).abs() < 5.0, "an octave down: {f}");
     }
 }

@@ -265,6 +265,60 @@ pub fn apply(masks: &[Mask], img: &mut Img, local: f64, px_scale: f32) {
     });
 }
 
+/// The masks as records for the GPU compositor (`coverage` in
+/// compose.wgsl), for a `w`×`h` layer image. Four `vec4`s per mask, then
+/// the pen points two per `vec4`; point offsets are relative to the start.
+/// Returns the number of masks (0 when none is active) and the records.
+pub fn gpu_records(masks: &[Mask], w: usize, h: usize, local: f64, px_scale: f32) -> (u32, Vec<[f32; 4]>) {
+    let active: Vec<&Mask> = masks.iter().filter(|m| m.enabled && (m.kind != MaskKind::Pen || m.points.len() >= 3)).collect();
+    if active.is_empty() {
+        return (0, Vec::new());
+    }
+    let start = if matches!(active[0].mode, MaskMode::Subtract | MaskMode::Intersect) { 1.0 } else { 0.0 };
+    let (fw, fh) = (w as f32, h as f32);
+    let mut out = Vec::with_capacity(active.len() * 4);
+    let mut points: Vec<[f32; 4]> = Vec::new();
+    let base = active.len() * 4;
+    for m in &active {
+        let feather = (m.feather.eval(local).max(0.0) * px_scale).max(0.6);
+        let expand = m.expansion.eval(local) * px_scale;
+        let opacity = (m.opacity.eval(local) / 100.0).clamp(0.0, 1.0);
+        let rot = m.rotation.eval(local).to_radians();
+        let (rs, rc) = (-rot).sin_cos();
+        let (cx, cy) = (m.x.eval(local) * fw, m.y.eval(local) * fh);
+        let (hw, hh) = ((m.w.eval(local) * fw / 2.0).abs().max(0.5), (m.h.eval(local) * fh / 2.0).abs().max(0.5));
+        let round = m.roundness.clamp(0.0, 1.0) * hw.min(hh);
+        let kind = match m.kind {
+            MaskKind::Rectangle => 0.0,
+            MaskKind::Ellipse => 1.0,
+            MaskKind::Pen => 2.0,
+        };
+        let mode = match m.mode {
+            MaskMode::Add => 0.0,
+            MaskMode::Subtract => 1.0,
+            MaskMode::Intersect => 2.0,
+            MaskMode::Difference => 3.0,
+        };
+        let (off, n) = if m.kind == MaskKind::Pen {
+            let off = base + points.len();
+            let path: Vec<[f32; 2]> = m.path(local).iter().map(|p| [p[0] * fw, p[1] * fh]).collect();
+            for pair in path.chunks(2) {
+                let b = pair.get(1).copied().unwrap_or([0.0; 2]);
+                points.push([pair[0][0], pair[0][1], b[0], b[1]]);
+            }
+            (off, path.len())
+        } else {
+            (0, 0)
+        };
+        out.push([kind, mode, m.invert as u8 as f32, opacity]);
+        out.push([cx, cy, hw, hh]);
+        out.push([rs, rc, round, feather]);
+        out.push([expand, off as f32, n as f32, start]);
+    }
+    out.extend(points);
+    (active.len() as u32, out)
+}
+
 /// Ready-made masks for the Mask creator.
 pub fn presets() -> Vec<(&'static str, Vec<Mask>)> {
     let mut vignette = Mask::new(MaskKind::Ellipse);

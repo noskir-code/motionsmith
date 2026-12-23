@@ -9,10 +9,26 @@
 //! ```
 
 mod designers;
+mod paths;
 pub mod dock;
 mod inspector;
 pub mod keymap;
 mod launcher;
+mod lib_preview;
+mod effects_creator;
+mod faces;
+mod cutout;
+mod recorder;
+mod comic_layout;
+mod tcache;
+mod motion_designer;
+mod palette;
+mod plugins;
+mod scopes;
+mod stock;
+mod subtitles;
+mod tracker;
+mod node_editor;
 mod library;
 mod prefs;
 mod preview;
@@ -23,7 +39,7 @@ pub mod widgets;
 mod windows;
 
 use crate::audio::AudioEngine;
-use crate::config::{AppConfig, RecentProject, Side};
+use crate::config::{AppConfig, RecentProject};
 use keymap::{Action, Keymap};
 use crate::effects::{Effect, EffectKind};
 use crate::img::Img;
@@ -49,6 +65,10 @@ pub enum Room {
     Generators,
     Mixer,
     Particles,
+    Motion,
+    Animate,
+    Stock,
+    Create,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,42 +105,154 @@ struct RenderReq {
     t: f64,
     w: usize,
     h: usize,
+    /// A frame of the timeline cache to show instead of rendering: the
+    /// segment video and the time inside it.
+    cached: Option<(PathBuf, f64)>,
+    /// Composite on the GPU (GPU mode).
+    gpu: bool,
+    /// The frame is needed in memory (paused, scopes): a GPU frame is read back.
+    keep: bool,
+    /// While playing: the next frame to render ahead (time, cached frame).
+    next: Option<(f64, Option<(PathBuf, f64)>)>,
 }
 
 pub struct RenderRes {
-    pub img: Arc<Img>,
+    /// The frame in memory (CPU renders and cached frames).
+    pub img: Option<Arc<Img>>,
+    /// The frame on the GPU (GPU playback).
+    pub gpu: Option<crate::gpu::GpuFrame>,
+    /// Composited on the GPU (also when read back into `img`).
+    pub on_gpu: bool,
+    /// A frame of the timeline cache (not rendered).
+    pub cached: bool,
     pub ms: f64,
 }
+
+
 
 struct PreviewWorker {
     tx: Sender<RenderReq>,
     rx: Receiver<RenderRes>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PreviewWorker {
-    fn new(ctx: egui::Context) -> Self {
+    /// Stop the thread and wait for it: its GPU compositor must be gone
+    /// before the graphics driver shuts down at exit.
+    fn shutdown(&mut self) {
+        let (dummy, _) = unbounded();
+        drop(std::mem::replace(&mut self.tx, dummy));
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for PreviewWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// What the preview thread renders with.
+struct PreviewRenderer {
+    r: Renderer,
+    compositor: Option<crate::gpu::Compositor>,
+    /// The open cache segment (kept while playing through it).
+    seg: Option<(PathBuf, crate::media::VideoDecoder)>,
+}
+
+impl PreviewRenderer {
+    #[allow(clippy::too_many_arguments)]
+    fn frame(&mut self, project: &Project, t: f64, w: usize, h: usize, cached: Option<&(PathBuf, f64)>, gpu: bool, keep: bool) -> RenderRes {
+        let t0 = Instant::now();
+        // a cached frame when there is one, else render
+        let img = cached.and_then(|(path, t)| {
+            if self.seg.as_ref().map(|(p, _)| p != path).unwrap_or(true) {
+                self.seg = crate::media::VideoDecoder::open(path, false).ok().map(|d| (path.clone(), d));
+            }
+            self.seg.as_mut()?.1.frame_at(*t, 1)
+        });
+        let cached = img.is_some();
+        let mut res = RenderRes { img, gpu: None, on_gpu: false, cached, ms: 0.0 };
+        if res.img.is_none()
+            && gpu
+            && let Some(c) = self.compositor.as_mut()
+        {
+            // GPU playback: the CPU prepares the layers, the GPU puts them together
+            let r = &mut self.r;
+            res.gpu = crate::cpu::limited(|| r.plan(project, t, w, h)).and_then(|plan| c.draw(&plan));
+            res.on_gpu = res.gpu.is_some();
+            // paused or scopes: the same GPU picture, read back for the tools
+            if keep && let Some(f) = res.gpu.take() {
+                let mut px = Vec::new();
+                c.read_back_into(&f, &mut px);
+                let mut img = Img::new(w, h);
+                for (p, q) in img.px.iter_mut().zip(px.as_chunks::<4>().0) {
+                    *p = [q[0] as f32 / 255.0, q[1] as f32 / 255.0, q[2] as f32 / 255.0, q[3] as f32 / 255.0];
+                }
+                res.img = Some(Arc::new(img));
+            }
+        }
+        if res.img.is_none() && res.gpu.is_none() {
+            let r = &mut self.r;
+            res.img = Some(Arc::new(crate::cpu::limited(|| r.render(project, t, w, h))));
+        }
+        res.ms = t0.elapsed().as_secs_f64() * 1000.0;
+        res
+    }
+}
+
+/// A frame rendered ahead of the playhead, waiting to be asked for.
+struct Ahead {
+    project: Arc<Project>,
+    t: f64,
+    w: usize,
+    h: usize,
+    gpu: bool,
+    keep: bool,
+    res: RenderRes,
+}
+
+impl PreviewWorker {
+    fn new(ctx: egui::Context, gpu: Option<crate::gpu::GpuContext>) -> Self {
         let (tx, req_rx) = unbounded::<RenderReq>();
         let (res_tx, rx) = unbounded::<RenderRes>();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("preview-render".into())
             .spawn(move || {
-                let mut r = Renderer::new();
+                let compositor = gpu.and_then(|g| g.compositor());
+                let mut pr = PreviewRenderer { r: Renderer::new(), compositor, seg: None };
+                pr.r.pool.use_proxies = true;
+                // the GPU converts video frames from YUV itself
+                pr.r.yuv_sources = pr.compositor.is_some();
+                let mut ahead: Option<Ahead> = None;
                 while let Ok(mut req) = req_rx.recv() {
                     // always render the most recent request
                     while let Ok(newer) = req_rx.try_recv() {
                         req = newer;
                     }
-                    let t0 = Instant::now();
-                    let img = r.render(&req.project, req.t, req.w, req.h);
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    if res_tx.send(RenderRes { img: Arc::new(img), ms }).is_err() {
+                    // the frame rendered ahead, when it is the one asked for
+                    let hit = ahead.take().filter(|a| Arc::ptr_eq(&a.project, &req.project) && a.t == req.t && a.w == req.w && a.h == req.h && a.gpu == req.gpu && a.keep == req.keep);
+                    let res = match hit {
+                        Some(a) => a.res,
+                        None => pr.frame(&req.project, req.t, req.w, req.h, req.cached.as_ref(), req.gpu, req.keep),
+                    };
+                    if res_tx.send(res).is_err() {
                         break;
                     }
                     ctx.request_repaint();
+                    // while playing, render the next frame now (unless the monitor already asks for another)
+                    if let Some((t, cached)) = &req.next
+                        && req_rx.is_empty()
+                    {
+                        let res = pr.frame(&req.project, *t, req.w, req.h, cached.as_ref(), req.gpu, req.keep);
+                        ahead = Some(Ahead { project: req.project.clone(), t: *t, w: req.w, h: req.h, gpu: req.gpu, keep: req.keep, res });
+                    }
                 }
             })
             .expect("spawn preview thread");
-        Self { tx, rx }
+        Self { tx, rx, thread: Some(thread) }
     }
 }
 
@@ -159,9 +291,27 @@ pub struct App {
     pub audio: AudioEngine,
     preview: PreviewWorker,
     preview_tex: Option<TextureHandle>,
+    /// The device eframe draws with (for GPU playback).
+    render_state: Option<eframe::egui_wgpu::RenderState>,
+    /// Name of the graphics card, when GPU playback is possible.
+    pub gpu_name: Option<String>,
+    /// The graphics device (GPU playback and GPU timeline caching).
+    pub gpu: Option<crate::gpu::GpuContext>,
+    /// The GPU output slots registered with egui: texture id + generation.
+    gpu_tex: [Option<(egui::TextureId, u64)>; 3],
+    /// The monitor shows a GPU frame (this texture) instead of `preview_tex`.
+    gpu_shown: Option<egui::TextureId>,
+    /// The last frame shown was composited on the GPU.
+    render_on_gpu: bool,
+    /// When the scopes were last drawn (they need frames in memory).
+    pub scopes_seen: Option<Instant>,
     pub last_frame: Option<Arc<Img>>,
     last_req: u64,
     pub render_ms: f64,
+    /// Playback frame rate (shown over the preview, logged per playback).
+    pub meter: crate::fps::PlaybackMeter,
+    /// Size of the last preview frame asked for.
+    last_req_size: (usize, usize),
 
     pub playhead: f64,
     pub playing: bool,
@@ -180,6 +330,24 @@ pub struct App {
     pub kf_editor: windows::KeyframeEditor,
     pub lut: windows::LutCreator,
     pub pcreator: windows::ParticleCreator,
+    pub mdesigner: motion_designer::MotionDesigner,
+    pub fxcreator: effects_creator::EffectsCreator,
+    pub lib_preview: Option<lib_preview::LibPreview>,
+    pub tracker: tracker::TrackerPanel,
+    pub palette: palette::Palette,
+    pub plugins: plugins::PluginsWindow,
+    pub stock: stock::StockState,
+    pub subs: subtitles::SubsState,
+    pub faces: faces::FacesState,
+    pub cutout: cutout::CutoutState,
+    pub recorder: recorder::RecorderState,
+    pub comic: comic_layout::ComicLayoutState,
+    pub tcache: tcache::TCacheState,
+    pub proxies: crate::proxy::ProxyManager,
+    discord: crate::discord::Discord,
+    pub egui_ctx: egui::Context,
+    pub scopes: scopes::ScopesState,
+    pub workspace: usize,
     watermark: Option<TextureHandle>,
     pub dock: egui_dock::DockState<dock::Pane>,
     pub dock_closed: Vec<dock::Pane>,
@@ -216,6 +384,7 @@ impl App {
         theme::apply(&cc.egui_ctx, &config.ui);
         let project = Project::default();
         let (import_tx, import_rx) = unbounded();
+        let gpu_device = cc.wgpu_render_state.as_ref().map(|rs| crate::gpu::GpuContext { adapter: rs.adapter.clone(), device: rs.device.clone(), queue: rs.queue.clone() });
         let audio = AudioEngine::new();
         let arc = Arc::new(project.clone());
         audio.set_project(arc.clone());
@@ -235,11 +404,20 @@ impl App {
             import_rx,
             pending_imports: 0,
             audio,
-            preview: PreviewWorker::new(cc.egui_ctx.clone()),
+            preview: PreviewWorker::new(cc.egui_ctx.clone(), gpu_device.clone()),
             preview_tex: None,
+            render_state: cc.wgpu_render_state.clone(),
+            gpu_name: gpu_device.as_ref().map(|g| g.adapter.get_info().name),
+            gpu: gpu_device.clone(),
+            gpu_tex: [None; 3],
+            gpu_shown: None,
+            render_on_gpu: false,
+            scopes_seen: None,
             last_frame: None,
             last_req: 0,
             render_ms: 0.0,
+            meter: Default::default(),
+            last_req_size: (0, 0),
             playhead: 0.0,
             playing: false,
             play_speed: 1.0,
@@ -257,6 +435,24 @@ impl App {
             kf_editor: windows::KeyframeEditor::default(),
             lut: windows::LutCreator::default(),
             pcreator: windows::ParticleCreator::default(),
+            mdesigner: motion_designer::MotionDesigner::default(),
+            fxcreator: effects_creator::EffectsCreator::default(),
+            lib_preview: None,
+            tracker: Default::default(),
+            palette: Default::default(),
+            plugins: Default::default(),
+            stock: Default::default(),
+            subs: Default::default(),
+            faces: Default::default(),
+            cutout: Default::default(),
+            recorder: Default::default(),
+            comic: Default::default(),
+            tcache: Default::default(),
+            proxies: Default::default(),
+            discord: crate::discord::Discord::new(),
+            egui_ctx: cc.egui_ctx.clone(),
+            scopes: Default::default(),
+            workspace: 0,
             watermark: None,
             dock: dock::load(),
             dock_closed: Vec::new(),
@@ -304,6 +500,9 @@ impl App {
         if app.shot.is_some() {
             app.debug_setup();
         }
+        if !app.config.ofx_no_autoscan {
+            plugins::start_scan(&app, &cc.egui_ctx, false);
+        }
         app
     }
 
@@ -312,6 +511,9 @@ impl App {
         if let Some(t) = std::env::var("MOTIONSMITH_SHOT_T").ok().and_then(|v| v.parse::<f64>().ok()) {
             self.playhead = t;
         }
+        if std::env::var_os("MOTIONSMITH_SHOT_PLAY").is_some() {
+            self.play(1.0);
+        }
         if let Ok(kind) = std::env::var("MOTIONSMITH_SHOT_SELECT") {
             let id = self.project.clips.iter().find(|c| match kind.as_str() {
                 "title" => matches!(c.source, ClipSource::Title(_)),
@@ -319,10 +521,52 @@ impl App {
                 "fx" => !c.effects.is_empty(),
                 "mask" => !c.masks.is_empty(),
                 "particles" => matches!(c.source, ClipSource::Particles(_)),
+                "motion" => matches!(c.source, ClipSource::MotionGraphic(_)),
                 "wheels" => c.effects.iter().any(|e| e.kind == EffectKind::ColorWheels),
                 _ => matches!(c.source, ClipSource::Media(_)),
             }).map(|c| c.id);
             if let Some(id) = id {
+                self.selection = vec![id];
+            }
+        }
+        if let Ok(spec) = std::env::var("MOTIONSMITH_SHOT_APPLY") {
+            let target = self.selection.first().copied().or_else(|| self.project.clips.iter().find(|c| matches!(c.source, ClipSource::Media(_)) && self.project.track(c.track).map(|t| t.kind == TrackKind::Video).unwrap_or(false)).map(|c| c.id));
+            if let Some(id) = target {
+                for item in spec.split(',') {
+                    let (kind, arg) = item.split_once(':').unwrap_or((item, "0"));
+                    let n: usize = arg.parse().unwrap_or(0);
+                    match kind {
+                        "look" => self.apply_look(n, id),
+                        "anim" => self.apply_animation(n, id),
+                        "ofx" => {
+                            // synchronous scan so the screenshot sees the plugin
+                            let bins = crate::ofx::find_binaries(&plugins::dirs(self));
+                            let found: Vec<_> = bins.iter().flat_map(|b| crate::ofx::probe_in_process(b).plugins).collect();
+                            crate::ofx::with_registry(|r| {
+                                r.plugins = found;
+                                r.scanned = true;
+                            });
+                            self.apply_ofx(n, id);
+                        }
+                        "denoise" => {
+                            if let Some(c) = self.project.clip_mut(id) {
+                                c.denoise = Some(Default::default());
+                            }
+                        }
+                        "flow" => {
+                            if let Some(c) = self.project.clip_mut(id) {
+                                c.frame_interp = crate::flow::FrameInterp::OpticalFlow;
+                                c.speed = 0.25;
+                            }
+                        }
+                        "repair" => {
+                            if let Some(c) = self.project.clip_mut(id) {
+                                c.audio_fx.push(crate::audio_fx::AudioFx::new(crate::audio_fx::AudioFxKind::DeNoise));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 self.selection = vec![id];
             }
         }
@@ -343,6 +587,10 @@ impl App {
                 "generators" => Room::Generators,
                 "mixer" => Room::Mixer,
                 "particles" => Room::Particles,
+                "motion" => Room::Motion,
+                "animate" => Room::Animate,
+                "stock" => Room::Stock,
+                "create" => Room::Create,
                 _ => Room::Media,
             };
         }
@@ -361,6 +609,27 @@ impl App {
             self.prefs.open = true;
             self.prefs.tab = prefs::Tab::from_name(&tab);
         }
+        if let Some(l) = std::env::var("MOTIONSMITH_SHOT_LAYOUT").ok().and_then(|v| v.parse().ok()) {
+            self.pending_layout = Some(l);
+        }
+        if let Ok(v) = std::env::var("MOTIONSMITH_SHOT_PREVIEW") {
+            use library::Payload;
+            let (kind, idx) = v.split_once(':').unwrap_or((v.as_str(), "0"));
+            let i: usize = idx.parse().unwrap_or(0);
+            let p = match kind {
+                "title" => Some(Payload::Title(i)),
+                "effect" => crate::effects::EffectKind::ALL.get(i).map(|k| Payload::Effect(*k)),
+                "transition" => crate::transitions::TransitionKind::ALL.get(i).map(|k| Payload::Transition(*k)),
+                "particles" => Some(Payload::Particles(i)),
+                "motion" => Some(Payload::Motion(i)),
+                "generator" => Some(Payload::Generator(i)),
+                "media" => self.project.media.get(i).map(|m| Payload::Media(m.id)),
+                _ => None,
+            };
+            if let Some(p) = p {
+                lib_preview::start(self, p);
+            }
+        }
         if let Ok(w) = std::env::var("MOTIONSMITH_SHOT_WINDOW") {
             match w.as_str() {
                 "kf" => self.kf_editor.open = true,
@@ -368,6 +637,98 @@ impl App {
                     self.lut.open = true;
                 }
                 "particles" => self.pcreator.open = true,
+                "motion" => self.mdesigner.open = true,
+                "effects" => {
+                    self.fxcreator.open = true;
+                    self.fxcreator.chain = vec![crate::effects::Effect::new(crate::effects::EffectKind::FilmEmulation), crate::effects::Effect::new(crate::effects::EffectKind::Halftone)];
+                }
+                "stinger" => self.tcreator.open_stinger(),
+                "plugins" => self.plugins.open = true,
+                "subtitles" => {
+                    dock::set_visible(self, dock::Pane::Subtitles, true);
+                    // MOTIONSMITH_SHOT_STT=<model id>: start speech to text right away
+                    if let Ok(m) = std::env::var("MOTIONSMITH_SHOT_STT") {
+                        subtitles::debug_start(self, &m);
+                    }
+                }
+                "faces" => {
+                    // select the first video clip, open Properties ▸ Faces, analyse
+                    let vid = self.project.clips.iter().find(|c| c.media_id().and_then(|m| self.project.media(m)).map(|m| m.has_video).unwrap_or(false)).map(|c| c.id);
+                    if let Some(id) = vid {
+                        self.selection = vec![id];
+                        self.insp.tab = inspector::Tab::Faces;
+                        dock::set_visible(self, dock::Pane::Properties, true);
+                        faces::analyse(self, id);
+                    }
+                }
+                "cutout" => {
+                    // select the first video clip and open Properties ▸ Background;
+                    // MOTIONSMITH_SHOT_CUTOUT=x,y,w,h picks a subject and analyses
+                    let vid = self.project.clips.iter().find(|c| c.media_id().and_then(|m| self.project.media(m)).map(|m| m.has_video).unwrap_or(false)).map(|c| c.id);
+                    if let Some(id) = vid {
+                        self.selection = vec![id];
+                        self.insp.tab = inspector::Tab::Background;
+                        dock::set_visible(self, dock::Pane::Properties, true);
+                        if let Ok(v) = std::env::var("MOTIONSMITH_SHOT_CUTOUT") {
+                            let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                            let t = self.playhead;
+                            if let Some(c) = self.project.clip_mut(id) {
+                                let src_t = c.source_time(t);
+                                let cut = c.cutout.get_or_insert_with(Default::default);
+                                if n.len() == 4 {
+                                    cut.pick = Some([n[0], n[1], n[2], n[3]]);
+                                    cut.pick_t = src_t;
+                                }
+                            }
+                            cutout::analyse(self, id);
+                        }
+                    }
+                }
+                "comic" => {
+                    // select every video clip and open the layout window
+                    self.selection = self.project.clips.iter().filter(|c| self.project.track(c.track).map(|t| t.kind == crate::model::TrackKind::Video).unwrap_or(false)).map(|c| c.id).collect();
+                    self.comic.open = true;
+                    if std::env::var("MOTIONSMITH_SHOT_COMIC").is_ok() {
+                        self.comic.template = std::env::var("MOTIONSMITH_SHOT_COMIC").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+                        self.comic.look = comic_layout::Look::Comic;
+                        comic_layout::apply_selected(self);
+                    }
+                }
+                "record" => {
+                    // MOTIONSMITH_SHOT_REC=<stop frame>: record right away, stop at that frame
+                    self.recorder.open = true;
+                    if std::env::var("MOTIONSMITH_SHOT_REC").is_ok() {
+                        recorder::debug_start(self);
+                    }
+                }
+                "palette" => {
+                    self.palette.show_palette();
+                    if let Ok(q) = std::env::var("MOTIONSMITH_SHOT_QUERY") {
+                        self.palette.set_query(&q);
+                    }
+                }
+                "tracker" => {
+                    self.tracker.open = true;
+                    if let Some(id) = self.project.clips.iter().find(|c| matches!(c.source, ClipSource::Media(_)) && self.project.track(c.track).map(|t| t.kind == TrackKind::Video).unwrap_or(false)).map(|c| c.id) {
+                        self.selection = vec![id];
+                        let start = self.project.clip(id).map(|c| c.start).unwrap_or(0.0);
+                        self.playhead = start + 0.5;
+                        if let Some(c) = self.project.clip_mut(id) {
+                            let mut t = crate::tracking::Tracker::default();
+                            for i in 0..30 {
+                                let f = i as f32 / 30.0;
+                                t.set(f as f64 * 2.0, 0.3 + 0.3 * f, 0.4 + 0.1 * (f * 6.0).sin(), if i % 9 == 0 { 0.6 } else { 0.95 });
+                            }
+                            c.trackers = vec![t];
+                        }
+                    }
+                }
+                "graph" => {
+                    let (n, g) = crate::graph::presets().remove(1);
+                    self.fxcreator.open_graph(g, None);
+                    self.fxcreator.graph_state.sel = Some(2);
+                    self.fxcreator.name = n.into();
+                }
                 "undock" => {
                     self.config.ui.undock_inspector = true;
                     self.config.ui.undock_library = true;
@@ -403,6 +764,11 @@ impl App {
         let Some((path, n, done)) = self.shot.as_mut() else { return };
         *n += 1;
         let frames = std::env::var("MOTIONSMITH_SHOT_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(90);
+        if std::env::var("MOTIONSMITH_SHOT_REC").ok().and_then(|v| v.parse::<u32>().ok()) == Some(*n) {
+            recorder::toggle(self);
+            ctx.request_repaint();
+            return;
+        }
         if *n == frames {
             let path = path.clone();
             let done = done.clone();
@@ -426,6 +792,13 @@ impl App {
     }
 
     // -------------------------------------------------------------- helpers
+
+    /// Show or hide the playback FPS meter above the Monitor's picture (kept).
+    pub fn toggle_fps_meter(&mut self) {
+        self.config.ui.show_fps = !self.config.ui.show_fps;
+        self.config.save();
+        self.notify(if self.config.ui.show_fps { "FPS meter shown above the Monitor's picture" } else { "FPS meter hidden" });
+    }
 
     pub fn notify(&mut self, msg: impl Into<String>) {
         self.status = Some((msg.into(), Instant::now(), false));
@@ -462,12 +835,16 @@ impl App {
         }
         self.play_speed = speed;
         self.playing = true;
+        let gpu = self.config.hw.gpu_playback && self.gpu_name.is_some();
+        self.meter.begin(self.project.settings.fps() * speed.abs(), gpu, (0, 0));
+        self.lib_preview = None;
         self.audio.play(self.playhead, speed);
     }
 
     pub fn stop(&mut self) {
         if self.playing {
             self.playing = false;
+            self.meter.end();
             self.audio.stop();
             self.playhead = self.project.settings.snap(self.playhead);
         }
@@ -809,6 +1186,56 @@ impl App {
         }
     }
 
+    /// Append a saved effect chain (Effects Creator) to a clip.
+    pub fn apply_effect_preset(&mut self, idx: usize, clip: Id) {
+        let Some((name, chain)) = self.config.effect_presets.get(idx).cloned() else { return };
+        let on_audio = self.project.clip(clip).and_then(|c| self.project.track(c.track)).map(|t| t.kind == TrackKind::Audio).unwrap_or(false);
+        if on_audio {
+            self.notify_err("Video effects can't be applied to audio clips");
+            return;
+        }
+        if let Some(c) = self.project.clip_mut(clip) {
+            c.effects.extend(chain);
+            self.selection = vec![clip];
+            self.insp.tab = inspector::Tab::Effects;
+            self.notify(format!("Applied effect chain “{name}”"));
+        }
+    }
+
+    pub fn apply_look(&mut self, idx: usize, clip: Id) {
+        let Some((name, _, chain)) = crate::effects_pro::looks().into_iter().nth(idx) else { return };
+        let on_audio = self.project.clip(clip).and_then(|c| self.project.track(c.track)).map(|t| t.kind == TrackKind::Audio).unwrap_or(false);
+        if on_audio {
+            self.notify_err("Looks can't be applied to audio clips");
+            return;
+        }
+        if let Some(c) = self.project.clip_mut(clip) {
+            c.effects.extend(chain);
+            self.selection = vec![clip];
+            self.insp.tab = inspector::Tab::Effects;
+            self.notify(format!("Applied look “{name}”"));
+        }
+    }
+
+    pub fn apply_ofx(&mut self, idx: usize, clip: Id) {
+        plugins::apply_plugin(self, idx, clip);
+    }
+
+    pub fn apply_animation(&mut self, idx: usize, clip: Id) {
+        let on_audio = self.project.clip(clip).and_then(|c| self.project.track(c.track)).map(|t| t.kind == TrackKind::Audio).unwrap_or(false);
+        if on_audio {
+            self.notify_err("Animations need a video, title or graphic clip");
+            return;
+        }
+        let (pw, ph) = (self.project.settings.width as f32, self.project.settings.height as f32);
+        let len = if self.lib.anim_len > 0.0 { self.lib.anim_len } else { 0.6 };
+        if let Some(c) = self.project.clip_mut(clip)
+            && crate::animations::apply_with(c, idx, len, pw, ph, self.lib.anim_ease) {
+                self.selection = vec![clip];
+                self.notify(format!("Animated with “{}” — edit the keyframes in Properties ▸ Motion", crate::animations::PRESETS[idx].name));
+            }
+    }
+
     pub fn apply_transition(&mut self, kind: TransitionKind, clip: Id, at_start: bool) {
         let dur = self.tl.default_transition;
         let group = self.project.linked_group(clip);
@@ -828,8 +1255,17 @@ impl App {
         self.notify(format!("Applied {}", kind.label()));
     }
 
+    /// A custom transition by payload index: the user's own, or a built-in
+    /// stinger (from [`library::STINGER_BASE`] on).
+    pub fn custom_transition(&self, idx: usize) -> Option<(String, crate::transitions::CustomTransition)> {
+        match idx.checked_sub(library::STINGER_BASE) {
+            Some(i) => crate::transitions::stinger_presets().into_iter().nth(i),
+            None => self.config.custom_transitions.get(idx).cloned(),
+        }
+    }
+
     pub fn apply_custom_transition(&mut self, idx: usize, clip: Id, at_start: bool) {
-        let Some((name, design)) = self.config.custom_transitions.get(idx).cloned() else { return };
+        let Some((name, design)) = self.custom_transition(idx) else { return };
         let dur = self.tl.default_transition;
         for id in self.project.linked_group(clip) {
             if let Some(c) = self.project.clip_mut(id) {
@@ -919,7 +1355,7 @@ impl App {
         self.clipboard = self.selection.iter().filter_map(|id| self.project.clip(*id).cloned()).collect();
         if !self.clipboard.is_empty() {
             // put something on the system clipboard so Ctrl+V always produces a paste event
-            self.pending_clip_text = Some(format!("MotionSmith: {} clip(s)", self.clipboard.len()));
+            self.pending_clip_text = Some(format!("Motionsmith: {} clip(s)", self.clipboard.len()));
             self.notify(format!("Copied {} clip(s)", self.clipboard.len()));
         }
     }
@@ -1047,6 +1483,36 @@ impl App {
         self.launcher.page = launcher::Page::New;
     }
 
+    /// Keep the Discord Rich Presence in step with what the user is doing.
+    fn update_discord(&mut self) {
+        let prefs = &self.config.discord;
+        if !prefs.enabled {
+            self.discord.set(None);
+            return;
+        }
+        let name = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| self.project.name.clone());
+        let details = match self.mode {
+            Mode::Launcher => "In the launcher".to_string(),
+            _ if prefs.show_project && !name.trim().is_empty() => format!("Editing “{}”", name.trim()),
+            _ => "Editing a video".to_string(),
+        };
+        let exporting = self.produce.job.as_ref().filter(|j| !j.finished()).map(|j| {
+            let s = j.status.lock();
+            if s.total > 0 { (s.frame * 100 / s.total).min(100) } else { 0 }
+        });
+        let state = match (exporting, self.mode) {
+            // round to 5 % steps: Discord limits how often the presence may change
+            (Some(p), _) if prefs.show_export => format!("Exporting {} %", p / 5 * 5),
+            (_, Mode::Launcher) => String::new(),
+            (_, Mode::Produce) => "Preparing an export".into(),
+            _ => {
+                let secs = self.project.duration().max(0.0) as u64;
+                format!("Timeline {}:{:02}", secs / 60, secs % 60)
+            }
+        };
+        self.discord.set(Some(crate::discord::Presence { details, state, start: self.discord.session_start }));
+    }
+
     pub fn go_launcher(&mut self) {
         self.stop();
         self.mode = Mode::Launcher;
@@ -1104,7 +1570,7 @@ impl App {
     }
 
     pub fn open_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("MotionSmith project", &["msproj"]).pick_file() {
+        if let Some(p) = rfd::FileDialog::new().add_filter("Motionsmith project", &["msproj"]).pick_file() {
             self.open_path(&p, ctx);
         }
     }
@@ -1130,7 +1596,7 @@ impl App {
         let path = match (&self.path, save_as) {
             (Some(p), false) => Some(p.clone()),
             _ => rfd::FileDialog::new()
-                .add_filter("MotionSmith project", &["msproj"])
+                .add_filter("Motionsmith project", &["msproj"])
                 .set_file_name(format!("{}.msproj", self.project.name))
                 .save_file()
                 .map(|p| if p.extension().is_none() { p.with_extension("msproj") } else { p }),
@@ -1175,7 +1641,10 @@ impl App {
         if self.prefs.capturing() {
             return;
         }
-        let typing = ctx.egui_wants_keyboard_input();
+        // an open dropdown / menu owns the keyboard too (arrows, Enter, Esc, Space,
+        // Delete): don't play, step frames or delete clips behind it
+        // and so does the open "Find a tool" palette (Esc closes it, not deselects)
+        let typing = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx) || self.palette.open;
         for a in self.keymap.poll(ctx, typing) {
             self.run_action(a, ctx);
         }
@@ -1215,6 +1684,12 @@ impl App {
                 let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
             }
+            CommandPalette => {
+                if self.mode == Mode::Edit {
+                    // the shortcut opens it, and closes it again
+                    self.palette.toggle(ctx.input(|i| i.time))
+                }
+            }
             Undo if self.mode != Mode::Launcher => self.undo(),
             Redo if self.mode != Mode::Launcher => self.redo(),
             _ if self.mode != Mode::Edit => {}
@@ -1227,6 +1702,7 @@ impl App {
                 dock::set_visible(self, dock::Pane::Properties, !v);
             }
             ToggleSafeAreas => self.safe_areas = !self.safe_areas,
+            ToggleFpsMeter => self.toggle_fps_meter(),
             Copy => self.copy(),
             Cut => self.cut(),
             Paste => self.paste(),
@@ -1313,6 +1789,8 @@ impl App {
             AddVideoTrack => {
                 self.project.add_track(TrackKind::Video);
             }
+            RecordAudio => recorder::toggle(self),
+            CacheTimeline => tcache::start(self),
             AddAudioTrack => {
                 self.project.add_track(TrackKind::Audio);
             }
@@ -1324,28 +1802,71 @@ impl App {
     // -------------------------------------------------------------- frame
 
     fn request_preview(&mut self, ctx: &egui::Context) {
+        // several results in one UI frame: only the last reaches the screen
+        let mut shown = None;
         while let Ok(res) = self.preview.rx.try_recv() {
-            let img = &res.img;
-            let ci = egui::ColorImage::from_rgba_premultiplied([img.w, img.h], &premul_rgba8(img));
-            match &mut self.preview_tex {
-                Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
-                None => self.preview_tex = Some(ctx.load_texture("preview", ci, egui::TextureOptions::LINEAR)),
-            }
             self.render_ms = res.ms;
-            self.last_frame = Some(res.img);
+            self.render_on_gpu = res.on_gpu;
+            if self.playing {
+                let src = if res.cached { crate::fps::Source::Cache } else if res.on_gpu { crate::fps::Source::Gpu } else { crate::fps::Source::Cpu };
+                let size = res.img.as_ref().map(|i| (i.w, i.h)).unwrap_or(self.last_req_size);
+                shown = Some((res.ms, src, size));
+            }
+            if let Some(img) = res.img {
+                let ci = egui::ColorImage::from_rgba_premultiplied([img.w, img.h], &premul_rgba8(&img));
+                match &mut self.preview_tex {
+                    Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
+                    None => self.preview_tex = Some(ctx.load_texture("preview", ci, egui::TextureOptions::LINEAR)),
+                }
+                self.last_frame = Some(img);
+                self.gpu_shown = None;
+            } else if let (Some(f), Some(rs)) = (res.gpu, &self.render_state) {
+                // show the GPU frame as it is: register its texture once per slot
+                let filter = eframe::egui_wgpu::wgpu::FilterMode::Linear;
+                let mut renderer = rs.renderer.write();
+                let id = match self.gpu_tex[f.slot] {
+                    Some((id, g)) if g == f.generation => id,
+                    Some((id, _)) => {
+                        renderer.update_egui_texture_from_wgpu_texture(&rs.device, &f.view, filter, id);
+                        id
+                    }
+                    None => renderer.register_native_texture(&rs.device, &f.view, filter),
+                };
+                self.gpu_tex[f.slot] = Some((id, f.generation));
+                self.gpu_shown = Some(id);
+            }
         }
-        let (w, h) = self.prev.render_size(&self.project.settings, self.preview_quality, self.playing);
+        if let Some((ms, src, size)) = shown {
+            self.meter.frame(ms, src, size);
+        }
+        let proxy = crate::proxy::active().then_some(self.config.proxy.size);
+        let (w, h) = self.prev.render_size(&self.project.settings, self.preview_quality, self.playing, proxy);
         let frame = self.project.settings.frame_of(self.playhead + 1e-6);
-        let key = hash3(self.version, frame as u64, (w * 100000 + h) as u64);
+        // proxies switched on/off or finished: the picture changes too
+        // GPU mode: every frame is composited on the GPU; paused frames and
+        // frames the scopes look at are read back into memory
+        let scopes = self.scopes_seen.is_some_and(|t| t.elapsed().as_secs_f32() < 0.5);
+        let gpu = self.config.hw.gpu_playback && self.gpu_name.is_some();
+        let keep = !self.playing || scopes;
+        let key = hash3(self.version.wrapping_add(crate::proxy::generation().wrapping_mul(0x9E37_79B9)), frame as u64, (w * 100000 + h) as u64 * 4 + gpu as u64 * 2 + keep as u64);
         if key != self.last_req {
             self.last_req = key;
             let t = self.project.settings.time_of(frame);
-            let _ = self.preview.tx.send(RenderReq { project: self.project_arc.clone(), t, w, h });
+            let cached = tcache::lookup(self, frame, h);
+            // render ahead: the frame playback reaches next
+            let next = self.playing.then(|| {
+                let step = (self.play_speed.abs().round() as i64).max(1) * if self.play_speed < 0.0 { -1 } else { 1 };
+                let nf = frame + step;
+                (self.project.settings.time_of(nf), tcache::lookup(self, nf, h))
+            });
+            self.last_req_size = (w, h);
+            let _ = self.preview.tx.send(RenderReq { project: self.project_arc.clone(), t, w, h, cached, gpu, keep, next });
         }
     }
 
-    pub fn preview_texture(&self) -> Option<&TextureHandle> {
-        self.preview_tex.as_ref()
+    /// The picture the monitor shows.
+    pub fn preview_texture(&self) -> Option<egui::TextureId> {
+        self.gpu_shown.or(self.preview_tex.as_ref().map(|t| t.id()))
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -1354,7 +1875,15 @@ impl App {
                 let logo = self.brand_logo(ui.ctx());
                 ui.add(egui::Image::new((logo.id(), egui::vec2(18.0 * logo.aspect_ratio(), 18.0))));
                 ui.add_space(8.0);
-                egui::MenuBar::new().ui(ui, |ui| self.menus(ui));
+                // MenuBar claims the whole remaining width; keep it to the width of its menus
+                // so the mode switch and the right-hand buttons stay visible.
+                let titles: &[&str] = if self.mode == Mode::Launcher { &["File", "Help"] } else { &["File", "Edit", "Clip", "Timeline", "Tools", "Window", "View", "Help"] };
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let pad = ui.spacing().button_padding.x * 2.0 + ui.spacing().item_spacing.x;
+                let menu_w: f32 = ui.fonts_mut(|f| titles.iter().map(|t| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x + pad).sum::<f32>()) + 6.0;
+                ui.allocate_ui(egui::vec2(menu_w, ui.spacing().interact_size.y), |ui| {
+                    egui::MenuBar::new().ui(ui, |ui| self.menus(ui));
+                });
                 let avail = ui.available_width();
                 ui.add_space((avail / 2.0 - 220.0).max(8.0));
                 let modes: &[(Mode, &str)] = if self.mode == Mode::Launcher { &[] } else { &[(Mode::Edit, "  ✂  Edit  "), (Mode::Produce, "  ⬆  Produce  ")] };
@@ -1370,10 +1899,35 @@ impl App {
                         }
                     }
                 }
+                if self.mode == Mode::Edit {
+                    ui.add_space(10.0);
+                    let cur = dock::WORKSPACES.get(self.workspace).map(|w| w.name).unwrap_or("Custom");
+                    egui::ComboBox::from_id_salt("workspace")
+                        .selected_text(RichText::new(format!("☰ {cur}")).color(theme::text_dim()))
+                        .width(140.0)
+                        .show_ui(ui, |ui| {
+                            ui.label(RichText::new("Workspaces").small().color(theme::text_dim()));
+                            for (i, w) in dock::WORKSPACES.iter().enumerate() {
+                                if ui.selectable_label(self.workspace == i, w.name).on_hover_text(w.hint).clicked() {
+                                    self.workspace = i;
+                                    self.pending_layout = Some(w.layout);
+                                    if let Some(r) = w.room {
+                                        self.room = r;
+                                    }
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Switch workspace (panel layout). Drag panel tabs to customise it.");
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("⚙").on_hover_text(format!("Preferences ({})", self.keymap.hint(Action::Preferences))).clicked() {
                         self.prefs.open = true;
                     }
+                    if self.mode == Mode::Edit
+                        && ui.button(RichText::new(format!("🔍 Find a tool  {}", self.keymap.hint(Action::CommandPalette))).color(theme::text_dim())).on_hover_text("Search every command, tool, effect, transition and title, or change the project's resolution and frame rate. Click again to close.").clicked() {
+                            self.palette.toggle(ui.input(|i| i.time));
+                        }
                     if self.mode != Mode::Launcher {
                         if ui.button("🏠").on_hover_text("Back to the launcher").clicked() {
                             self.go_launcher();
@@ -1418,6 +1972,42 @@ impl App {
 
     fn tools_menu(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Creators").small().color(theme::text_dim()));
+        if ui.button("🎬 Motion Designer…").on_hover_text("Animated shape & text layers: motion graphics, lower thirds, stingers").clicked() {
+            self.mdesigner.open = true;
+            ui.close();
+        }
+        if ui.button("🎯 Motion Tracker…").on_hover_text("Track a point in a video, then attach titles/graphics or stabilize").clicked() {
+            self.tracker.open = true;
+            ui.close();
+        }
+        if ui.button("🎙 Record audio…").on_hover_text("Record a voice-over from a microphone at the playhead (Alt+R)").clicked() {
+            self.recorder.open = true;
+            ui.close();
+        }
+        if ui.button("🗯 Comic Page Layout…").on_hover_text("Turn the selected clips into the panels of a comic page").clicked() {
+            self.comic.open = true;
+            ui.close();
+        }
+        if ui.button("💬 Subtitles & speech to text…").on_hover_text("Caption tracks in any language, auto subtitles from speech, SRT / VTT").clicked() {
+            dock::set_visible(self, dock::Pane::Subtitles, true);
+            ui.close();
+        }
+        if ui.button("🔌 OpenFX Plugins…").on_hover_text("DaVinci Resolve–format (OFX) plugins: folders, scan, apply").clicked() {
+            self.plugins.open = true;
+            ui.close();
+        }
+        if ui.button("🔀 Node Graph Editor…").on_hover_text("Node-based effects and compositing (Effects Creator in graph mode)").clicked() {
+            palette::open_tool(self, "graph");
+            ui.close();
+        }
+        if ui.button("✏ Effects Creator…").on_hover_text("Build and save your own effect chains").clicked() {
+            self.fxcreator.open = true;
+            ui.close();
+        }
+        if ui.button("⚡ Stinger Creator…").on_hover_text("Transitions that cut behind a full-frame animation or video").clicked() {
+            self.tcreator.open_stinger();
+            ui.close();
+        }
         if ui.button("💫 Particle Creator…").clicked() {
             self.pcreator.open = true;
             ui.close();
@@ -1551,6 +2141,10 @@ impl App {
         });
         if !editing {
             ui.menu_button("Help", |ui| {
+                if ui.button(format!("🔍 Find a command or tool…  {}", self.keymap.hint(Action::CommandPalette))).clicked() {
+                    self.palette.show_palette();
+                    ui.close();
+                }
                 if ui.button(format!("About {}", crate::about::about().name)).clicked() {
                     self.dialogs.about = true;
                 }
@@ -1633,6 +2227,19 @@ impl App {
                 self.project.insert_space(self.playhead, 1.0);
             }
             ui.separator();
+            if tcache::is_running(self) {
+                if ui.button("✖ Stop caching the timeline").clicked() {
+                    tcache::cancel(self);
+                    ui.close();
+                }
+            } else {
+                self.menu_item(ui, Action::CacheTimeline, true);
+            }
+            if ui.button("🗑 Delete timeline cache").on_hover_text("Delete the cache folder next to the project, so the next run renders every frame again").clicked() {
+                tcache::delete(self);
+                ui.close();
+            }
+            ui.separator();
             ui.checkbox(&mut self.tl.snapping, format!("Snapping  ({})", self.keymap.hint(Action::ToggleSnap)));
             ui.checkbox(&mut self.tl.ripple, format!("Ripple Editing  ({})", self.keymap.hint(Action::ToggleRipple)));
             ui.checkbox(&mut self.loop_playback, "Loop Playback (In/Out)");
@@ -1646,6 +2253,9 @@ impl App {
         ui.menu_button("Window", |ui| windows::window_menu(self, ui));
         ui.menu_button("View", |ui| {
             ui.checkbox(&mut self.config.ui.show_status_bar, "Status Bar");
+            if ui.checkbox(&mut self.config.ui.show_fps, format!("Playback FPS Meter  ({})", self.keymap.hint(Action::ToggleFpsMeter))).changed() {
+                self.config.save();
+            }
             ui.checkbox(&mut self.safe_areas, "Title / Action Safe Guides");
             ui.menu_button("Workspace layout", |ui| {
                 for (i, name) in dock::LAYOUTS.iter().enumerate() {
@@ -1674,10 +2284,37 @@ impl App {
             }
         });
         ui.menu_button("Help", |ui| {
+            if ui.button(format!("🔍 Find a command or tool…  {}", self.keymap.hint(Action::CommandPalette))).clicked() {
+                self.palette.show_palette();
+                ui.close();
+            }
             if ui.button(format!("About {}", crate::about::about().name)).clicked() {
                 self.dialogs.about = true;
             }
         });
+    }
+
+    /// One line telling the user what they can do right now.
+    fn context_hint(&self) -> String {
+        let f1 = self.keymap.hint(Action::CommandPalette);
+        if let Some(lp) = &self.lib_preview {
+            return format!("Previewing “{}” — press Add / Apply, double-click its tile or drag it to the timeline · Esc returns to the program", lp.name);
+        }
+        if self.tracker.open {
+            return "Motion Tracker: drag the yellow box in the Monitor onto a detailed spot, then Track forward".into();
+        }
+        if self.project.clips.is_empty() {
+            return format!("Start here: import media (Ctrl+I) or drop files on the window, then drag them to the timeline · {f1} finds any tool");
+        }
+        match self.selection.len() {
+            0 => format!("Click a library item to preview it, double-click or drag to use it · click a clip to edit it · {f1} finds any tool"),
+            1 => format!(
+                "Clip selected: drag to move, drag its edges to trim · {} split · {} delete · right-click for more · Properties shows its settings",
+                self.keymap.hint(Action::Split),
+                self.keymap.hint(Action::Delete)
+            ),
+            n => format!("{n} clips selected: drag to move them together · {} deletes · Ctrl+C copies", self.keymap.hint(Action::Delete)),
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1692,6 +2329,14 @@ impl App {
                                 .on_hover_text(msg.as_str());
                         });
                     }
+                if self.status.as_ref().map(|s| s.1.elapsed().as_secs_f64() >= 6.0).unwrap_or(true) && self.mode == Mode::Edit {
+                    let w = (ui.available_width() - 520.0).max(120.0);
+                    let hint = self.context_hint();
+                    ui.scope(|ui| {
+                        ui.set_max_width(w);
+                        ui.add(egui::Label::new(RichText::new(format!("💡 {hint}")).color(theme::text_dim())).truncate());
+                    });
+                }
                 if self.pending_imports > 0 {
                     ui.spinner();
                     ui.label(format!("Importing {}…", self.pending_imports));
@@ -1701,17 +2346,30 @@ impl App {
                     ui.spinner();
                     ui.label(format!("Analysing {loading} media…"));
                 }
+                tcache::status(self, ui);
+                if !self.playing
+                    && let Some(sum) = &self.meter.summary
+                {
+                    let short: String = sum.split(", 1 %").next().unwrap_or(sum).to_string();
+                    ui.label(RichText::new(format!("Last playback: {short}")).color(theme::text_dim()).small())
+                        .on_hover_text(format!("{sum}\n\nEvery playback is written to {}", crate::fps::log_path().display()));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let s = &self.project.settings;
                     ui.label(
                         RichText::new(format!(
-                            "{}×{}  •  {:.3} fps  •  {} Hz  •  render {:.0} ms  •  🔊 {}",
+                            "{}×{}  •  {:.3} fps  •  {} Hz  •  render {:.0} ms{}  •  🔊 {}",
                             s.width,
                             s.height,
                             s.fps(),
                             s.sample_rate,
                             self.render_ms,
-                            if self.audio.has_device() { "on" } else { "off" }
+                            if self.render_on_gpu { " (GPU)" } else { "" },
+                            match (self.audio.has_device(), self.playing && self.audio.shared.lock().played_cached) {
+                                (false, _) => "off",
+                                (true, true) => "on (cached)",
+                                (true, false) => "on",
+                            }
                         ))
                         .color(theme::text_dim())
                         .small(),
@@ -1803,6 +2461,7 @@ impl App {
         if self.dialogs.about {
             let mut open = true;
             let a = crate::about::about();
+            let _ = self.brand_logo(ctx);
             egui::Window::new(format!("About {}", a.name)).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     if let Some(logo) = &self.logo_tex {
@@ -1909,9 +2568,69 @@ fn premul_rgba8(img: &Img) -> Vec<u8> {
 
 impl eframe::App for App {
     fn on_exit(&mut self) {
+        self.preview.shutdown();
+        if let Some(job) = &self.tcache.job {
+            job.stop_and_wait();
+        }
         dock::save(&self.dock);
         self.config.keymap = self.keymap.to_config();
         self.config.save();
+    }
+
+    /// Debug aid: `MOTIONSMITH_SHOT_CLICKS="x,y@frame;r:x,y@frame"` injects real (right with `r:`)
+    /// mouse clicks (logical points) so screenshots can test click handling.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Some((_, n, _)) = self.shot.as_ref() else { return };
+        // scripted runs ignore the real keyboard and mouse
+        raw.events.retain(|e| {
+            !matches!(
+                e,
+                egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. } | egui::Event::PointerGone
+            )
+        });
+        let Ok(spec) = std::env::var("MOTIONSMITH_SHOT_CLICKS") else { return };
+        for item in spec.split(';') {
+            let Some((xy, f)) = item.rsplit_once('@') else { continue };
+            // typing: "type:text@frame"
+            if let Some(text) = xy.strip_prefix("type:") {
+                if f.trim().parse::<u32>().ok() == Some(*n) {
+                    raw.events.push(egui::Event::Text(text.to_string()));
+                }
+                continue;
+            }
+            // drag: "x,y>x2,y2@frame" presses, moves over 10 frames, releases
+            if let Some((from, to)) = xy.split_once('>') {
+                let parse = |v: &str| v.split_once(',').and_then(|(x, y)| Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?)));
+                let (Some(a), Some(b), Ok(f)) = (parse(from), parse(to), f.trim().parse::<u32>()) else { continue };
+                let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                if *n + 1 == f {
+                    raw.events.push(egui::Event::PointerMoved(a));
+                } else if *n == f {
+                    raw.events.push(btn(a, true));
+                } else if *n > f && *n <= f + 10 {
+                    raw.events.push(egui::Event::PointerMoved(a + (b - a) * ((*n - f) as f32 / 10.0)));
+                } else if *n == f + 12 {
+                    raw.events.push(btn(b, false));
+                }
+                continue;
+            }
+            // right click: "r:x,y@frame"
+            let (xy, which) = match xy.strip_prefix("r:") {
+                Some(rest) => (rest, egui::PointerButton::Secondary),
+                None => (xy, egui::PointerButton::Primary),
+            };
+            let Some((x, y)) = xy.split_once(',') else { continue };
+            let (Ok(x), Ok(y), Ok(f)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>(), f.trim().parse::<u32>()) else { continue };
+            let pos = egui::pos2(x, y);
+            let button = |pressed| egui::Event::PointerButton { pos, button: which, pressed, modifiers: Default::default() };
+            if *n + 1 == f {
+                raw.events.push(egui::Event::PointerMoved(pos));
+            } else if *n == f {
+                raw.events.push(button(true));
+            } else if *n == f + 1 {
+                raw.events.push(button(false));
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1934,6 +2653,27 @@ impl eframe::App for App {
         }
 
         self.poll_imports(&ctx);
+        stock::poll(self, &ctx);
+        subtitles::poll(self);
+        faces::poll(self);
+        cutout::poll(self);
+        tcache::poll(self);
+        match self.proxies.tick(&self.project, &self.config.proxy) {
+            Some(Ok(m)) => self.notify(m),
+            Some(Err(e)) => self.notify_err(e),
+            None => {}
+        }
+        crate::hwaccel::set_decode(self.config.hw.decode);
+        crate::cpu::set_limit(self.config.hw.cpu_limit);
+        crate::hwaccel::set_ai_device(self.config.hw.ai_device);
+        self.proxies.device = self.config.hw.proxy_device;
+        self.update_discord();
+        if self.proxies.busy().is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        if self.lib_preview.is_none() {
+            self.audio.stop_audition();
+        }
 
         // dropped files from the OS
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
@@ -2025,6 +2765,13 @@ impl eframe::App for App {
         windows::keyframe_editor(self, &ctx);
         windows::lut_creator(self, &ctx);
         windows::particle_creator(self, &ctx);
+        motion_designer::motion_designer(self, &ctx);
+        effects_creator::effects_creator(self, &ctx);
+        tracker::tracker_window(self, &ctx);
+        recorder::recorder_window(self, &ctx);
+        comic_layout::window(self, &ctx);
+        plugins::window(self, &ctx);
+        palette::show(self, &ctx);
         windows::undocked_panels(self, &ctx);
         timeline::popups(self, &ctx);
         self.debug_screenshot(&ctx);
@@ -2034,9 +2781,9 @@ impl eframe::App for App {
         }
 
         let title = if self.mode == Mode::Launcher {
-            "MotionSmith".to_string()
+            "Motionsmith".to_string()
         } else {
-            format!("{}{} — MotionSmith", self.project.name, if self.dirty() { " *" } else { "" })
+            format!("{}{} — Motionsmith", self.project.name, if self.dirty() { " *" } else { "" })
         };
         if title != self.title_set {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));

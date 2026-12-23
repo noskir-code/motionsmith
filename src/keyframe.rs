@@ -19,10 +19,12 @@ pub enum Easing {
     /// Overshoot then settle.
     Back,
     Bounce,
+    /// Springs past the end and wobbles into place.
+    Elastic,
 }
 
 impl Easing {
-    pub const ALL: [Easing; 7] = [
+    pub const ALL: [Easing; 8] = [
         Easing::Linear,
         Easing::EaseIn,
         Easing::EaseOut,
@@ -30,7 +32,34 @@ impl Easing {
         Easing::Hold,
         Easing::Back,
         Easing::Bounce,
+        Easing::Elastic,
     ];
+
+    /// The curves that make sense for a movement from start to end (paths,
+    /// transitions, animations): all but Hold.
+    pub const CURVES: [Easing; 7] = [
+        Easing::Linear,
+        Easing::EaseIn,
+        Easing::EaseOut,
+        Easing::EaseInOut,
+        Easing::Back,
+        Easing::Bounce,
+        Easing::Elastic,
+    ];
+
+    /// What the curve does, for tooltips.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Easing::Linear => "Even speed all the way",
+            Easing::EaseIn => "Starts slowly and speeds up",
+            Easing::EaseOut => "Starts fast and slows down to stop",
+            Easing::EaseInOut => "Speeds up, then slows down to stop",
+            Easing::Hold => "Jumps to the next value",
+            Easing::Back => "Goes a little past the end, then settles",
+            Easing::Bounce => "Bounces at the end like a dropped ball",
+            Easing::Elastic => "Springs past the end and wobbles into place",
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -41,6 +70,7 @@ impl Easing {
             Easing::Hold => "Hold",
             Easing::Back => "Overshoot",
             Easing::Bounce => "Bounce",
+            Easing::Elastic => "Elastic",
         }
     }
 
@@ -65,6 +95,14 @@ impl Easing {
                 1.0 + c3 * (x - 1.0).powi(3) + c1 * (x - 1.0).powi(2)
             }
             Easing::Bounce => bounce_out(x),
+            Easing::Elastic => {
+                if x <= 0.0 || x >= 1.0 {
+                    x
+                } else {
+                    let c4 = std::f32::consts::TAU / 3.0;
+                    2f32.powf(-10.0 * x) * ((x * 10.0 - 0.75) * c4).sin() + 1.0
+                }
+            }
         }
     }
 }
@@ -343,6 +381,18 @@ mod tests {
         a.set_easing_at(0.0, Easing::Hold);
         a.set(2.0, 5.0);
         assert_eq!(a.eval(1.9), 1.0);
+    }
+
+    #[test]
+    fn every_curve_starts_at_0_and_ends_at_1() {
+        for e in Easing::CURVES {
+            assert!(e.apply(0.0).abs() < 1e-4, "{e:?}");
+            assert!((e.apply(1.0) - 1.0).abs() < 1e-3, "{e:?}");
+        }
+        // ease in is slow at the start, ease out fast
+        assert!(Easing::EaseIn.apply(0.25) < 0.25 && Easing::EaseOut.apply(0.25) > 0.25);
+        // elastic overshoots on the way
+        assert!((0..100).any(|i| Easing::Elastic.apply(i as f32 / 100.0) > 1.0));
     }
 
     #[test]

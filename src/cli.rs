@@ -2,8 +2,9 @@
 //!
 //! ```text
 //! motionsmith render <project.msproj> <output> [--format mp4|hevc|av1|webm|prores|ffv1|gif|png|m4a|mp3|wav|flac]
-//!                                              [--quality draft|good|high|best] [--size WxH]
+//!                                              [--quality draft|good|high|best] [--size WxH] [--hw auto|…]
 //! motionsmith slideshow <output> <media files...>   quick montage with transitions, titles and music
+//! motionsmith bench-playback <project.msproj> [--from S] [--seconds N] [--size WxH] [--mode gpu|cpu|both]
 //! ```
 
 use crate::audio::AudioMap;
@@ -21,17 +22,24 @@ pub fn run(args: &[String]) -> Option<Result<()>> {
     match args.first().map(|s| s.as_str()) {
         Some("render") => Some(render_cmd(&args[1..])),
         Some("slideshow") => Some(slideshow_cmd(&args[1..])),
+        Some("bench-playback") => Some(bench_playback(&args[1..])),
         Some("install-desktop") => Some(crate::desktop::install().map(|p| println!("Installed {}", p.display()))),
         Some("export-icon") => Some(match args.get(1) {
             Some(p) => {
                 let size = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(512);
-                crate::desktop::write_logo_png(std::path::Path::new(p), size).map_err(Into::into)
+                let path = std::path::Path::new(p);
+                if args.iter().any(|a| a == "--project") {
+                    // project-file (document) icon, for packaging
+                    std::fs::write(path, crate::desktop::encode_png(size, size, &crate::assets::file_icon_rgba(size))).map_err(Into::into)
+                } else {
+                    crate::desktop::write_logo_png(path, size).map_err(Into::into)
+                }
             }
-            None => Err(anyhow!("usage: motionsmith export-icon <file.png> [size]")),
+            None => Err(anyhow!("usage: motionsmith export-icon <file.png> [size] [--project]")),
         }),
         Some("--help") | Some("-h") => {
             println!(
-                "MotionSmith video editor\n\n  motionsmith [project.msproj]          open the editor\n  motionsmith render <project> <out> [--format F] [--quality Q] [--size WxH]\n  motionsmith slideshow <out> <files...>\n  motionsmith install-desktop           add the app + icon to the desktop menu / taskbar\n  motionsmith export-icon <file.png> [size]"
+                "Motionsmith video editor\n\n  motionsmith [project.msproj]          open the editor\n  motionsmith render <project> <out> [--format F] [--quality Q] [--size WxH] [--hw auto|nvenc|qsv|amf|vaapi|videotoolbox]\n  motionsmith slideshow <out> <files...>\n  motionsmith bench-playback <project> [--from S] [--seconds N] [--size WxH] [--mode gpu|cpu|both]   how fast playback runs\n  motionsmith install-desktop           add the app + icon to the desktop menu / taskbar\n  motionsmith export-icon <file.png> [size] [--project]"
             );
             Some(Ok(()))
         }
@@ -87,12 +95,14 @@ fn load_audio(p: &Project) -> AudioMap {
     map
 }
 
-pub fn export_blocking(p: Project, out: PathBuf, format: Format, quality: Quality, size: Option<(u32, u32)>) -> Result<()> {
+pub fn export_blocking(p: Project, out: PathBuf, format: Format, quality: Quality, size: Option<(u32, u32)>, hw: crate::hwaccel::HwEncoder) -> Result<()> {
     let audio = load_audio(&p);
     let (w, h) = size.unwrap_or((p.settings.width, p.settings.height));
     let range = p.work_area.unwrap_or((0.0, p.duration()));
-    let settings = ExportSettings { path: out.clone(), format, width: w, height: h, quality, range, hw_accel: false };
-    let job = export::start(Arc::new(p), audio, settings);
+    let settings = ExportSettings { path: out.clone(), format, width: w, height: h, quality, range, hw, embed_subs: true, sidecar_subs: false };
+    // GPU mode (the app's setting): frames put together on the graphics card
+    let gpu = if crate::config::AppConfig::load().hw.gpu_playback { crate::gpu::GpuContext::headless() } else { None };
+    let job = export::start(Arc::new(p), audio, settings, gpu);
     let mut last = String::new();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -119,13 +129,14 @@ pub fn export_blocking(p: Project, out: PathBuf, format: Format, quality: Qualit
 
 fn render_cmd(args: &[String]) -> Result<()> {
     if args.len() < 2 {
-        bail!("usage: motionsmith render <project.msproj> <output> [--format F] [--quality Q] [--size WxH]");
+        bail!("usage: motionsmith render <project.msproj> <output> [--format F] [--quality Q] [--size WxH] [--hw auto|nvenc|qsv|amf|vaapi|videotoolbox]");
     }
     let p = Project::load(Path::new(&args[0]))?;
     let out = PathBuf::from(&args[1]);
     let mut format = guess_format(&out);
     let mut quality = Quality::High;
     let mut size = None;
+    let mut hw = crate::hwaccel::HwEncoder::Off;
     let mut i = 2;
     while i < args.len() {
         let v = args.get(i + 1).ok_or_else(|| anyhow!("missing value for {}", args[i]))?;
@@ -144,11 +155,24 @@ fn render_cmd(args: &[String]) -> Result<()> {
                 let (w, h) = v.split_once('x').ok_or_else(|| anyhow!("size must be WxH"))?;
                 size = Some((w.parse()?, h.parse()?));
             }
+            "--hw" => {
+                use crate::hwaccel::HwEncoder as H;
+                hw = match v.as_str() {
+                    "off" => H::Off,
+                    "auto" => H::Auto,
+                    "nvenc" => H::Nvenc,
+                    "qsv" => H::Qsv,
+                    "amf" => H::Amf,
+                    "vaapi" => H::Vaapi,
+                    "videotoolbox" => H::VideoToolbox,
+                    _ => bail!("unknown hardware encoder {v} (off, auto, nvenc, qsv, amf, vaapi, videotoolbox)"),
+                }
+            }
             other => bail!("unknown option {other}"),
         }
         i += 2;
     }
-    export_blocking(p, out, format, quality, size)
+    export_blocking(p, out, format, quality, size, hw)
 }
 
 /// Build a quick montage: visuals on V1 with transitions, audio on A3,
@@ -248,7 +272,7 @@ pub fn build_slideshow(files: &[PathBuf]) -> Result<Project> {
         first.effects.push(blur);
     }
     let mut title = TitleData::default();
-    title.text = "MotionSmith".into();
+    title.text = "Motionsmith".into();
     title.animation = TextAnimation::ZoomIn;
     title.outline_width = 3.0;
     title.gradient = Some([1.0, 0.3, 0.6, 1.0]);
@@ -303,5 +327,126 @@ fn slideshow_cmd(args: &[String]) -> Result<()> {
     p.save(&proj_path)?;
     eprintln!("Saved project {}", proj_path.display());
     let fmt = guess_format(&out);
-    export_blocking(p, out, fmt, Quality::Good, None)
+    export_blocking(p, out, fmt, Quality::Good, None, crate::hwaccel::HwEncoder::Off)
+}
+
+/// Render a stretch of the timeline as playback does (GPU mode: the frame
+/// put together on the GPU, CPU mode: on the processor), frame after frame
+/// as fast as possible, and say how many frames a second that makes.
+fn bench_playback(args: &[String]) -> Result<()> {
+    let usage = "usage: motionsmith bench-playback <project.msproj> [--from S] [--seconds N] [--size WxH] [--mode gpu|cpu|both]";
+    let path = args.first().ok_or_else(|| anyhow!(usage))?;
+    let p = Project::load(Path::new(path))?;
+    let (mut from, mut secs, mut size, mut mode) = (0.0, 5.0, None, "both".to_string());
+    let mut i = 1;
+    while i < args.len() {
+        let v = args.get(i + 1).ok_or_else(|| anyhow!(usage))?;
+        match args[i].as_str() {
+            "--from" => from = v.parse()?,
+            "--seconds" => secs = v.parse()?,
+            "--size" => {
+                let (w, h) = v.split_once('x').ok_or_else(|| anyhow!("size must be WxH"))?;
+                size = Some((w.parse::<usize>()?, h.parse::<usize>()?));
+            }
+            "--mode" => mode = v.clone(),
+            _ => bail!(usage),
+        }
+        i += 2;
+    }
+    let (w, h) = size.unwrap_or((p.settings.width as usize, p.settings.height as usize));
+    let fps = p.settings.fps();
+    let frames = ((secs * fps).round() as i64).max(1);
+    let start = p.settings.frame_of(from);
+    let gpu_ctx = if mode != "cpu" { crate::gpu::GpuContext::headless() } else { None };
+    if mode != "cpu" && gpu_ctx.is_none() {
+        eprintln!("no GPU found: CPU mode only");
+    }
+    for gpu in [true, false] {
+        if (gpu && mode == "cpu") || (!gpu && mode == "gpu") {
+            continue;
+        }
+        let mut comp = if gpu { gpu_ctx.as_ref().and_then(|g| g.compositor()) } else { None };
+        if gpu && comp.is_none() {
+            continue;
+        }
+        let mut r = crate::render::Renderer::new();
+        r.yuv_sources = comp.is_some();
+        let (mut times, mut on_gpu) = (Vec::new(), 0);
+        let t_all = std::time::Instant::now();
+        for f in start..start + frames {
+            let t = p.settings.time_of(f);
+            let t0 = std::time::Instant::now();
+            let drawn = comp.as_mut().and_then(|c| {
+                let plan = crate::cpu::limited(|| r.plan(&p, t, w, h))?;
+                let fr = c.draw(&plan)?;
+                c.wait();
+                Some(fr)
+            });
+            if drawn.is_some() {
+                on_gpu += 1;
+            } else {
+                let _ = crate::cpu::limited(|| r.render(&p, t, w, h));
+            }
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let total = t_all.elapsed().as_secs_f64();
+        // the first frames open decoders: leave them out of the averages
+        let warm = &times[(times.len() / 10).min(5)..];
+        let avg = warm.iter().sum::<f64>() / warm.len().max(1) as f64;
+        let mut sorted = warm.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let p95 = sorted.get(((sorted.len().max(1) - 1) as f64 * 0.95) as usize).copied().unwrap_or(0.0);
+        let max = sorted.last().copied().unwrap_or(0.0);
+        let line = format!(
+            "bench {} mode {w}×{h}: {:.1} fps possible (project {:.2} fps), {:.1} ms average / {:.1} ms 95th / {:.1} ms max, {frames} frames in {:.1} s, {:.0} % put together on the GPU",
+            if gpu { "GPU" } else { "CPU" },
+            1000.0 / avg.max(1e-6),
+            fps,
+            avg,
+            p95,
+            max,
+            total,
+            on_gpu as f64 / frames as f64 * 100.0
+        );
+        println!("{line}");
+        crate::fps::log(&format!("{line} ({})", Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod bench_project {
+    use super::*;
+
+    /// Writes a playback benchmark project (BENCH_VIDEO → BENCH_OUT): video
+    /// with effects, an animated title and snow.
+    #[test]
+    #[ignore]
+    fn make_bench_project() {
+        let (Some(video), Some(out)) = (std::env::var_os("BENCH_VIDEO"), std::env::var_os("BENCH_OUT")) else { return };
+        let mut p = Project::default();
+        p.settings.width = 1920;
+        p.settings.height = 1080;
+        while p.video_tracks().count() < 3 {
+            p.add_track(TrackKind::Video);
+        }
+        let v: Vec<Id> = p.video_tracks().map(|t| t.id).collect();
+        let m = media::probe(Path::new(&video)).expect("probed");
+        let (mid, dur) = (m.id, m.duration.min(10.0));
+        p.media.push(m);
+        let mut c = Clip::new(v[0], "street", ClipSource::Media(mid), 0.0, dur);
+        for (k, vals) in [(EffectKind::Exposure, vec![0.2]), (EffectKind::HueSaturation, vec![10.0, 20.0, 0.0]), (EffectKind::GaussianBlur, vec![4.0]), (EffectKind::Vignette, vec![])] {
+            let mut e = Effect::new(k);
+            for (i, x) in vals.into_iter().enumerate() {
+                e.params[i] = Anim::new(x);
+            }
+            c.effects.push(e);
+        }
+        p.clips.push(c);
+        let td = TitleData { text: "Benchmark".into(), size: 120.0, shadow: true, shadow_blur: 8.0, glow: 10.0, outline_width: 3.0, animation: TextAnimation::Wave, ..Default::default() };
+        p.clips.push(Clip::new(v[1], "title", ClipSource::Title(td), 0.0, dur));
+        let snow = crate::particles::presets().into_iter().find(|(n, _)| n.contains("Snow")).map(|x| x.1).unwrap_or_default();
+        p.clips.push(Clip::new(v[2], "snow", ClipSource::Particles(snow), 0.0, dur));
+        p.save(Path::new(&out)).expect("saved");
+    }
 }

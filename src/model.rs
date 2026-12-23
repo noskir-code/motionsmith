@@ -249,6 +249,10 @@ pub struct Transform {
     pub anchor_y: Anim,
     /// Percent.
     pub opacity: Anim,
+    /// Travel along a path (a preset or an SVG's line named "path"): the
+    /// clip's centre follows it, Position X / Y then offset it.
+    #[serde(default)]
+    pub path: Option<crate::paths::MotionPath>,
 }
 
 fn hundred() -> Anim {
@@ -267,6 +271,7 @@ impl Default for Transform {
             anchor_x: Anim::new(0.0),
             anchor_y: Anim::new(0.0),
             opacity: Anim::new(100.0),
+            path: None,
         }
     }
 }
@@ -306,11 +311,25 @@ pub struct Crop {
     pub right: f32,
     pub top: f32,
     pub bottom: f32,
+    /// Put the part left after cropping where the whole picture's centre was
+    /// (it also becomes the centre for rotation and scale).
+    #[serde(default)]
+    pub recenter: bool,
 }
 
 impl Crop {
     pub fn is_none(&self) -> bool {
         self.left <= 0.0 && self.right <= 0.0 && self.top <= 0.0 && self.bottom <= 0.0
+    }
+
+    /// Centre of the part left after cropping, relative to the picture's
+    /// centre, for a picture `nw` × `nh` (natural px).
+    pub fn visible_center(&self, nw: f32, nh: f32) -> [f32; 2] {
+        let l = self.left.clamp(0.0, 100.0) / 100.0;
+        let r = self.right.clamp(0.0, 100.0) / 100.0;
+        let t = self.top.clamp(0.0, 100.0) / 100.0;
+        let b = self.bottom.clamp(0.0, 100.0) / 100.0;
+        [(l - r) / 2.0 * nw, (t - b) / 2.0 * nh]
     }
 }
 
@@ -323,11 +342,34 @@ pub struct AudioProps {
     pub fade_in: f64,
     pub fade_out: f64,
     pub muted: bool,
+    /// Pitch change in semitones (fractions = cents), without changing speed.
+    #[serde(default)]
+    pub pitch: f32,
+    /// Keep the original pitch when the clip's speed changes (otherwise it
+    /// sounds higher / lower, like a tape).
+    #[serde(default = "yes")]
+    pub keep_pitch: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for AudioProps {
     fn default() -> Self {
-        Self { volume: Anim::new(0.0), pan: Anim::new(0.0), fade_in: 0.0, fade_out: 0.0, muted: false }
+        Self { volume: Anim::new(0.0), pan: Anim::new(0.0), fade_in: 0.0, fade_out: 0.0, muted: false, pitch: 0.0, keep_pitch: true }
+    }
+}
+
+impl Clip {
+    /// Pitch-shift ratio the mixer applies to this clip's sound (1 = none):
+    /// the Pitch setting, plus the correction for speed with *Keep pitch*.
+    pub fn pitch_ratio(&self) -> f32 {
+        let mut r = crate::pitch::ratio(self.audio.pitch);
+        if self.audio.keep_pitch && (self.speed - 1.0).abs() > 1e-4 && self.speed > 0.0 {
+            r /= self.speed as f32;
+        }
+        r.clamp(0.25, 4.0)
     }
 }
 
@@ -432,6 +474,9 @@ pub struct TitleData {
     pub animation: TextAnimation,
     /// In/out animation length in seconds.
     pub anim_duration: f64,
+    /// Speed curve of the in/out animations (None = each animation's own).
+    #[serde(default)]
+    pub anim_ease: Option<crate::keyframe::Easing>,
     #[serde(default)]
     pub italic: bool,
     #[serde(default)]
@@ -459,6 +504,93 @@ pub struct TitleData {
     /// Text opacity in percent.
     #[serde(default = "hundred_f")]
     pub opacity: f32,
+    /// Shape of the background box.
+    #[serde(default)]
+    pub box_shape: BoxShape,
+    /// Border around the box (px, 0 = none).
+    #[serde(default)]
+    pub box_border: f32,
+    #[serde(default = "white4")]
+    pub box_border_color: [f32; 4],
+    /// Picture used as the box (BoxShape::Custom): PNG, JPG, WebP or SVG.
+    #[serde(default)]
+    pub box_image: Option<PathBuf>,
+    /// Custom box: part of the picture's left / right ends kept unstretched (percent).
+    #[serde(default = "twenty_five")]
+    pub box_slice: f32,
+}
+
+fn white4() -> [f32; 4] {
+    [1.0; 4]
+}
+fn twenty_five() -> f32 {
+    25.0
+}
+
+/// Shape of a title's background box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BoxShape {
+    #[default]
+    Rectangle,
+    Pill,
+    Slanted,
+    CutCorners,
+    Hexagon,
+    Arrow,
+    Tag,
+    Ribbon,
+    SpeechBubble,
+    ThoughtBubble,
+    Ellipse,
+    Underline,
+    Brackets,
+    /// Comic explosion star (POW! BAM!).
+    Burst,
+    /// Spiky comic shout bubble.
+    Shout,
+    /// A picture stretched behind the text.
+    Custom,
+}
+
+impl BoxShape {
+    pub const ALL: [BoxShape; 16] = [
+        BoxShape::Rectangle,
+        BoxShape::Pill,
+        BoxShape::Slanted,
+        BoxShape::CutCorners,
+        BoxShape::Hexagon,
+        BoxShape::Arrow,
+        BoxShape::Tag,
+        BoxShape::Ribbon,
+        BoxShape::SpeechBubble,
+        BoxShape::ThoughtBubble,
+        BoxShape::Ellipse,
+        BoxShape::Underline,
+        BoxShape::Brackets,
+        BoxShape::Burst,
+        BoxShape::Shout,
+        BoxShape::Custom,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            BoxShape::Rectangle => "Rectangle",
+            BoxShape::Pill => "Pill",
+            BoxShape::Slanted => "Slanted",
+            BoxShape::CutCorners => "Cut corners",
+            BoxShape::Hexagon => "Hexagon",
+            BoxShape::Arrow => "Arrow",
+            BoxShape::Tag => "Tag",
+            BoxShape::Ribbon => "Ribbon banner",
+            BoxShape::SpeechBubble => "Speech bubble",
+            BoxShape::ThoughtBubble => "Thought bubble",
+            BoxShape::Ellipse => "Ellipse",
+            BoxShape::Underline => "Underline",
+            BoxShape::Brackets => "Corner brackets",
+            BoxShape::Burst => "Comic burst (POW!)",
+            BoxShape::Shout => "Comic shout bubble",
+            BoxShape::Custom => "Custom picture…",
+        }
+    }
 }
 
 fn ninety() -> f32 {
@@ -493,6 +625,7 @@ impl Default for TitleData {
             pos_y: 0.5,
             animation: TextAnimation::Fade,
             anim_duration: 0.6,
+            anim_ease: None,
             italic: false,
             bold: false,
             gradient: None,
@@ -504,6 +637,11 @@ impl Default for TitleData {
             uppercase: false,
             out_animation: None,
             opacity: 100.0,
+            box_shape: BoxShape::Rectangle,
+            box_border: 0.0,
+            box_border_color: white4(),
+            box_image: None,
+            box_slice: 25.0,
         }
     }
 }
@@ -529,6 +667,8 @@ pub enum ClipSource {
     Adjustment,
     /// Particle generator.
     Particles(crate::particles::ParticleSystem),
+    /// Motion graphic (animated shape / text layers).
+    MotionGraphic(crate::motion::MotionGraphic),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -566,8 +706,23 @@ pub struct Clip {
     /// Use the clip on the track above as a matte.
     #[serde(default)]
     pub matte: MatteMode,
+    /// Motion trackers (positions in the source frame).
+    #[serde(default)]
+    pub trackers: Vec<crate::tracking::Tracker>,
     #[serde(default)]
     pub motion_blur: Option<MotionBlur>,
+    /// In-between frame synthesis for speed changes (optical flow etc.).
+    #[serde(default)]
+    pub frame_interp: crate::flow::FrameInterp,
+    /// Video noise reduction.
+    #[serde(default)]
+    pub denoise: Option<crate::flow::Denoise>,
+    /// Face recognition + blur (people found by the analysis).
+    #[serde(default)]
+    pub face_blur: Option<crate::faces::FaceBlur>,
+    /// Background removal (subject cut-out).
+    #[serde(default)]
+    pub cutout: Option<crate::cutout::Cutout>,
     /// Colour label index for the timeline.
     #[serde(default)]
     pub label: u8,
@@ -600,6 +755,11 @@ impl Clip {
             masks: Vec::new(),
             matte: MatteMode::None,
             motion_blur: None,
+            frame_interp: Default::default(),
+            denoise: None,
+            face_blur: None,
+            cutout: None,
+            trackers: Vec::new(),
             label: 0,
             disabled: false,
         }
@@ -754,6 +914,9 @@ pub struct Project {
     pub work_area: Option<(f64, f64)>,
     #[serde(default)]
     pub master_volume_db: f32,
+    /// Subtitle tracks (one language each).
+    #[serde(default)]
+    pub subtitles: Vec<crate::subtitles::SubtitleTrack>,
 }
 
 impl Default for Project {
@@ -775,6 +938,7 @@ impl Default for Project {
             markers: Vec::new(),
             work_area: None,
             master_volume_db: 0.0,
+            subtitles: Vec::new(),
         }
     }
 }
@@ -1061,6 +1225,79 @@ impl Project {
         id
     }
 
+    /// A new track of `kind` right above (or below) track `near`. Video
+    /// tracks draw bottom first, so "above" is later in the list; audio
+    /// tracks list top first, so "above" is earlier.
+    pub fn insert_track_near(&mut self, near: Id, kind: TrackKind, above: bool) -> Id {
+        let Some(i) = self.tracks.iter().position(|t| t.id == near) else { return self.add_track(kind) };
+        if self.tracks[i].kind != kind {
+            return self.add_track(kind);
+        }
+        let name = self.free_track_name(kind);
+        let t = Track::new(kind, name);
+        let id = t.id;
+        let later = match kind {
+            TrackKind::Video => above,
+            TrackKind::Audio => !above,
+        };
+        self.tracks.insert(if later { i + 1 } else { i }, t);
+        id
+    }
+
+    /// "Video N" / "Audio N" with the first number no track uses.
+    fn free_track_name(&self, kind: TrackKind) -> String {
+        let base = match kind {
+            TrackKind::Video => "Video",
+            TrackKind::Audio => "Audio",
+        };
+        (1..).map(|n| format!("{base} {n}")).find(|n| !self.tracks.iter().any(|t| &t.name == n)).unwrap_or_default()
+    }
+
+    /// Move a track one place up (or down) among the tracks of its kind, as
+    /// the timeline shows them. False when it is already at that end.
+    pub fn move_track(&mut self, id: Id, up: bool) -> bool {
+        let Some(i) = self.tracks.iter().position(|t| t.id == id) else { return false };
+        let kind = self.tracks[i].kind;
+        let later = match kind {
+            TrackKind::Video => up,
+            TrackKind::Audio => !up,
+        };
+        let j = if later { (i + 1..self.tracks.len()).find(|&j| self.tracks[j].kind == kind) } else { (0..i).rev().find(|&j| self.tracks[j].kind == kind) };
+        match j {
+            Some(j) => {
+                self.tracks.swap(i, j);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A copy of a track with its settings and clips, right above it.
+    pub fn duplicate_track(&mut self, id: Id) -> Option<Id> {
+        let i = self.tracks.iter().position(|t| t.id == id)?;
+        let src = self.tracks[i].clone();
+        let new = self.insert_track_near(id, src.kind, true);
+        if let Some(t) = self.tracks.iter_mut().find(|t| t.id == new) {
+            let keep = t.id;
+            *t = Track { id: keep, name: format!("{} copy", src.name), ..src };
+        }
+        let copies: Vec<Clip> = self
+            .clips
+            .iter()
+            .filter(|c| c.track == id)
+            .map(|c| {
+                let mut c = c.clone();
+                c.id = new_id();
+                c.track = new;
+                // links tie a clip to its sound on another track: not copied
+                c.link = None;
+                c
+            })
+            .collect();
+        self.clips.extend(copies);
+        Some(new)
+    }
+
     pub fn remove_track(&mut self, id: Id) {
         self.clips.retain(|c| c.track != id);
         self.tracks.retain(|t| t.id != id);
@@ -1123,6 +1360,9 @@ impl Project {
         for m in &p.markers {
             max = max.max(m.id);
         }
+        for s in &p.subtitles {
+            max = max.max(s.id);
+        }
         bump_ids(max);
         Ok(p)
     }
@@ -1147,6 +1387,19 @@ fn split_anims(left: &Clip, right: &mut Clip, local: f64) {
     }
     right.audio.volume = left.audio.volume.split_tail(local);
     right.audio.pan = left.audio.pan.split_tail(local);
+    // masks and effect masks keep their motion too
+    for m in &mut right.masks {
+        for a in m.anims_mut() {
+            *a = a.split_tail(local);
+        }
+    }
+    for e in &mut right.effects {
+        if let Some(m) = &mut e.mask {
+            for a in [&mut m.x, &mut m.y, &mut m.w, &mut m.h] {
+                *a = a.split_tail(local);
+            }
+        }
+    }
 }
 
 fn split_anims_head(c: &mut Clip, local: f64) {
@@ -1160,6 +1413,18 @@ fn split_anims_head(c: &mut Clip, local: f64) {
     }
     c.audio.volume = c.audio.volume.split_head(local);
     c.audio.pan = c.audio.pan.split_head(local);
+    for m in &mut c.masks {
+        for a in m.anims_mut() {
+            *a = a.split_head(local);
+        }
+    }
+    for e in &mut c.effects {
+        if let Some(m) = &mut e.mask {
+            for a in [&mut m.x, &mut m.y, &mut m.w, &mut m.h] {
+                *a = a.split_head(local);
+            }
+        }
+    }
 }
 
 pub fn db_to_gain(db: f32) -> f32 {
@@ -1168,6 +1433,50 @@ pub fn db_to_gain(db: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn track_insert_move_duplicate() {
+        let mut p = Project::default();
+        let vids = |p: &Project| p.video_tracks().map(|t| t.name.clone()).collect::<Vec<_>>();
+        let auds = |p: &Project| p.audio_tracks().map(|t| t.name.clone()).collect::<Vec<_>>();
+        let v1 = p.video_tracks().next().unwrap().id;
+        let before = vids(&p);
+        // above Video 1 = right after it (video tracks draw bottom first)
+        let n = p.insert_track_near(v1, TrackKind::Video, true);
+        let after = vids(&p);
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(after[1], p.track(n).unwrap().name);
+        assert!(!before.contains(&after[1]), "a new name: {after:?}");
+        let below = p.insert_track_near(v1, TrackKind::Video, false);
+        assert_eq!(p.video_tracks().next().unwrap().id, below);
+        // audio: above = earlier in the list
+        let a1 = p.audio_tracks().next().unwrap().id;
+        let na = p.insert_track_near(a1, TrackKind::Audio, true);
+        assert_eq!(p.audio_tracks().next().unwrap().id, na);
+        assert!(p.tracks.iter().position(|t| t.kind == TrackKind::Audio).unwrap() > p.tracks.iter().rposition(|t| t.kind == TrackKind::Video).unwrap(), "videos stay before audio");
+        // moves stay among tracks of the same kind
+        let top_video = p.video_tracks().last().unwrap().id;
+        assert!(!p.move_track(top_video, true));
+        assert!(p.move_track(top_video, false));
+        assert_ne!(p.video_tracks().last().unwrap().id, top_video);
+        assert!(!p.move_track(na, true));
+        let _ = auds(&p);
+        // duplicate copies settings and clips, without links
+        p.track_mut(v1).unwrap().opacity = 40.0;
+        let mut c = Clip::new(v1, "c", ClipSource::Color([1.0; 4]), 1.0, 2.0);
+        c.link = Some(new_id());
+        p.clips.push(c);
+        let d = p.duplicate_track(v1).unwrap();
+        let dt = p.track(d).unwrap();
+        assert_eq!(dt.opacity, 40.0);
+        assert!(dt.name.ends_with("copy"));
+        let copies: Vec<&Clip> = p.clips.iter().filter(|c| c.track == d).collect();
+        assert_eq!(copies.len(), 1);
+        assert!(copies[0].link.is_none() && copies[0].start == 1.0);
+        let pos = |id| p.video_tracks().position(|t| t.id == id).unwrap();
+        assert_eq!(pos(d), pos(v1) + 1, "the copy sits right above");
+    }
+
     use super::*;
 
     fn project_with_clip() -> (Project, Id) {

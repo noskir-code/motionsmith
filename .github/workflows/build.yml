@@ -1,0 +1,116 @@
+# Builds and tests Motionsmith on Linux, Windows and macOS. Pushing a tag
+# like v0.1.0 also publishes a GitHub release with the three packages.
+name: build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang cmake ffmpeg \
+            libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libavdevice-dev \
+            libswscale-dev libswresample-dev \
+            glslc libvulkan-dev \
+            libasound2-dev libgtk-3-dev libxkbcommon-dev libwayland-dev
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: cargo test --release
+      - name: Package
+        run: |
+          mkdir -p dist/motionsmith
+          cp target/release/motionsmith README.md dist/motionsmith/
+          tar -C dist -czf target/release/motionsmith-linux-x86_64.tar.gz motionsmith
+      - uses: actions/upload-artifact@v4
+        with:
+          name: motionsmith-linux-x86_64
+          path: target/release/motionsmith-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: FFmpeg (shared build)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip"
+          Invoke-WebRequest $url -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath C:\
+          $dir = (Get-ChildItem C:\ -Directory -Filter "ffmpeg-n8.1*").FullName
+          "FFMPEG_DIR=$dir" | Out-File -Append $env:GITHUB_ENV
+          "$dir\bin" | Out-File -Append $env:GITHUB_PATH
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -Append $env:GITHUB_ENV
+      # speech to text on the GPU: whisper.cpp's Vulkan backend needs glslc and vulkan-1.lib
+      - uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          vulkan_version: latest
+          install_runtime: true
+          cache: true
+          stripdown: true
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: cargo test --release
+      - name: Package
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1 -FFmpegDir $env:FFMPEG_DIR
+      - uses: actions/upload-artifact@v4
+        with:
+          name: motionsmith-windows-x64
+          path: target/release/Motionsmith-win64.zip
+
+  # Apple silicon only (macos-14 runners are arm64): Homebrew stopped
+  # publishing prebuilt Intel macOS packages in August 2026.
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: System libraries
+        run: brew install ffmpeg pkg-config cmake dylibbundler
+      - uses: Swatinem/rust-cache@v2
+      # Metal instead of Vulkan for speech to text
+      - run: cargo build --release --no-default-features
+      - run: cargo test --release --no-default-features
+      - name: Package
+        run: packaging/macos/make-app.sh --dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: motionsmith-macos-arm64
+          path: target/release/Motionsmith.dmg
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Name the packages after the version
+        run: |
+          v="${GITHUB_REF_NAME}"
+          mv dist/motionsmith-linux-x86_64.tar.gz "dist/Motionsmith-$v-linux-x86_64.tar.gz"
+          mv dist/Motionsmith-win64.zip "dist/Motionsmith-$v-windows-x64.zip"
+          mv dist/Motionsmith.dmg "dist/Motionsmith-$v-macos-arm64.dmg"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

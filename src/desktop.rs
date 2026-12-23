@@ -9,6 +9,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const APP_ID: &str = "motionsmith";
+/// MIME type of `.msproj` project files.
+pub const PROJECT_MIME: &str = "application/x-motionsmith-project";
+/// Icon name of project files (freedesktop: MIME type with '/' → '-').
+const PROJECT_ICON: &str = "application-x-motionsmith-project";
+
+fn mime_xml() -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n  <mime-type type=\"{PROJECT_MIME}\">\n    <comment>Motionsmith project</comment>\n    <icon name=\"{PROJECT_ICON}\"/>\n    <generic-icon name=\"{PROJECT_ICON}\"/>\n    <glob pattern=\"*.msproj\"/>\n  </mime-type>\n</mime-info>\n"
+    )
+}
 
 /// Straight-alpha RGBA app icon (from `assets/motionsmith-timeline-app-icon.svg`).
 pub fn logo_rgba(size: u32) -> Vec<u8> {
@@ -111,16 +121,34 @@ pub fn install() -> anyhow::Result<PathBuf> {
     let svg = data.join(format!("icons/hicolor/scalable/apps/{APP_ID}.svg"));
     std::fs::create_dir_all(svg.parent().unwrap())?;
     std::fs::write(&svg, crate::assets::APP_ICON)?;
+    // project files (.msproj): MIME type + icon
+    for size in [16u32, 24, 32, 48, 64, 128, 256, 512] {
+        let p = data.join(format!("icons/hicolor/{size}x{size}/mimetypes/{PROJECT_ICON}.png"));
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(&p, encode_png(size, size, &crate::assets::file_icon_rgba(size)))?;
+    }
+    let fsvg = data.join(format!("icons/hicolor/scalable/mimetypes/{PROJECT_ICON}.svg"));
+    std::fs::create_dir_all(fsvg.parent().unwrap())?;
+    std::fs::write(&fsvg, crate::assets::FILE_ICON)?;
+    let mime = data.join("mime/packages/motionsmith.xml");
+    let mime_changed = std::fs::read_to_string(&mime).ok().as_deref() != Some(mime_xml().as_str());
+    if mime_changed {
+        std::fs::create_dir_all(mime.parent().unwrap())?;
+        std::fs::write(&mime, mime_xml())?;
+        let _ = std::process::Command::new("update-mime-database").arg(data.join("mime")).output();
+    }
     let exe = std::env::current_exe()?;
     let about = crate::about::about();
     let desktop = format!(
-        "[Desktop Entry]\nType=Application\nName={name}\nGenericName=Video Editor\nComment={comment}\nExec=\"{exe}\" %F\nIcon={APP_ID}\nTerminal=false\nCategories=AudioVideo;Video;AudioVideoEditing;\nKeywords=video;editor;nle;montage;\nStartupWMClass={APP_ID}\nStartupNotify=true\n",
+        "[Desktop Entry]\nType=Application\nName={name}\nGenericName=Video Editor\nComment={comment}\nExec=\"{exe}\" %F\nIcon={APP_ID}\nMimeType={PROJECT_MIME};\nTerminal=false\nCategories=AudioVideo;Video;AudioVideoEditing;\nKeywords=video;editor;nle;montage;\nStartupWMClass={APP_ID}\nStartupNotify=true\n",
         name = about.name,
         comment = about.description.replace('\n', " "),
         exe = exe.display(),
     );
     let path = data.join(format!("applications/{APP_ID}.desktop"));
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(desktop.as_str()) {
+    if mime_changed || std::fs::read_to_string(&path).ok().as_deref() != Some(desktop.as_str()) {
         std::fs::create_dir_all(path.parent().unwrap())?;
         let mut f = std::fs::File::create(&path)?;
         f.write_all(desktop.as_bytes())?;
@@ -133,6 +161,10 @@ pub fn install() -> anyhow::Result<PathBuf> {
 
 /// Called at startup: keep the integration in sync (cheap when nothing changed).
 pub fn ensure_installed() {
+    #[cfg(windows)]
+    if let Err(e) = windows::register() {
+        eprintln!("file association: {e}");
+    }
     if !cfg!(unix) || cfg!(target_os = "macos") {
         return;
     }
@@ -141,12 +173,55 @@ pub fn ensure_installed() {
     let desktop = data.join(format!("applications/{APP_ID}.desktop"));
     let exe = std::env::current_exe().ok().map(|e| e.display().to_string()).unwrap_or_default();
     let stamp = data.join(format!("icons/hicolor/scalable/apps/{APP_ID}.svg"));
-    let same_icon = std::fs::read(&stamp).map(|d| d == crate::assets::APP_ICON).unwrap_or(false);
+    let fstamp = data.join(format!("icons/hicolor/scalable/mimetypes/{PROJECT_ICON}.svg"));
+    let same_icon = std::fs::read(&stamp).map(|d| d == crate::assets::APP_ICON).unwrap_or(false)
+        && std::fs::read(&fstamp).map(|d| d == crate::assets::FILE_ICON).unwrap_or(false)
+        && std::fs::read_to_string(data.join("mime/packages/motionsmith.xml")).map(|m| m == mime_xml()).unwrap_or(false);
     let up_to_date = icon.exists() && same_icon && std::fs::read_to_string(&desktop).map(|s| s.contains(&exe)).unwrap_or(false);
     if !up_to_date {
         if let Err(e) = install() {
             eprintln!("desktop integration: {e}");
         }
+    }
+}
+
+/// Windows: associate `.msproj` with Motionsmith (per user, no admin rights)
+/// and give project files the Motionsmith file icon.
+#[cfg(windows)]
+mod windows {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const PROG_ID: &str = "Motionsmith.Project";
+
+    fn reg(args: &[&str]) -> std::io::Result<()> {
+        let out = Command::new("reg").args(args).creation_flags(CREATE_NO_WINDOW).output()?;
+        if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).to_string())) }
+    }
+
+    pub fn register() -> anyhow::Result<()> {
+        let dir = crate::config::config_dir();
+        std::fs::create_dir_all(&dir)?;
+        let ico = dir.join("motionsmith-project.ico");
+        let exe = std::env::current_exe()?;
+        // only touch the registry when something changed
+        let stamp = dir.join("file-association.txt");
+        let want = format!("{}\n{}", exe.display(), crate::assets::FILE_ICON_ICO.len());
+        if ico.exists() && std::fs::read_to_string(&stamp).map(|s| s == want).unwrap_or(false) {
+            return Ok(());
+        }
+        std::fs::write(&ico, crate::assets::FILE_ICON_ICO)?;
+        let classes = r"HKCU\Software\Classes";
+        let open = format!("\"{}\" \"%1\"", exe.display());
+        let icon = format!("{},0", ico.display());
+        reg(&["add", &format!(r"{classes}\.msproj"), "/ve", "/d", PROG_ID, "/f"])?;
+        reg(&["add", &format!(r"{classes}\.msproj"), "/v", "Content Type", "/d", super::PROJECT_MIME, "/f"])?;
+        reg(&["add", &format!(r"{classes}\{PROG_ID}"), "/ve", "/d", "Motionsmith project", "/f"])?;
+        reg(&["add", &format!(r"{classes}\{PROG_ID}\DefaultIcon"), "/ve", "/d", &icon, "/f"])?;
+        reg(&["add", &format!(r"{classes}\{PROG_ID}\shell\open\command"), "/ve", "/d", &open, "/f"])?;
+        std::fs::write(&stamp, want)?;
+        Ok(())
     }
 }
 
@@ -159,6 +234,9 @@ mod tests {
         let png = encode_png(2, 2, &[255; 16]);
         assert_eq!(&png[1..4], b"PNG");
         assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+        let file = crate::assets::file_icon_rgba(48);
+        assert!(file.chunks(4).any(|p| p[3] == 255) && file.chunks(4).any(|p| p[3] == 0));
+        assert!(mime_xml().contains("*.msproj") && mime_xml().contains(PROJECT_ICON));
         let logo = logo_rgba(64);
         assert!(logo.chunks(4).any(|p| p[3] == 255) && logo.chunks(4).any(|p| p[3] == 0));
     }

@@ -33,7 +33,7 @@ fn panel_window(app: &mut App, ctx: &egui::Context, key: &str, title: &str, size
     }
     let vid = egui::ViewportId::from_hash_of(("motionsmith-panel", key));
     let builder = egui::ViewportBuilder::default()
-        .with_title(format!("{title} — MotionSmith"))
+        .with_title(format!("{title} — Motionsmith"))
         .with_app_id(crate::desktop::APP_ID)
         .with_inner_size(size)
         .with_min_inner_size([320.0, 200.0])
@@ -69,6 +69,8 @@ pub fn undocked_panels(app: &mut App, ctx: &egui::Context) {
     panel_window(app, ctx, "preview", "Monitor", [960.0, 600.0], |u| &mut u.undock_preview, |app, ui| super::preview::show(app, ui));
     panel_window(app, ctx, "timeline", "Timeline", [1400.0, 520.0], |u| &mut u.undock_timeline, |app, ui| super::timeline::show(app, ui));
     panel_window(app, ctx, "mixer", "Audio Mixer", [640.0, 420.0], |u| &mut u.undock_mixer, |app, ui| super::library::mixer_room(app, ui));
+    panel_window(app, ctx, "scopes", "Scopes", [520.0, 360.0], |u| &mut u.undock_scopes, |app, ui| super::scopes::show(app, ui));
+    panel_window(app, ctx, "subtitles", "Subtitles", [520.0, 620.0], |u| &mut u.undock_subtitles, |app, ui| super::subtitles::show(app, ui));
 }
 
 /// Small "pop out" button for panel headers.
@@ -84,11 +86,212 @@ pub fn undock_button(ui: &mut egui::Ui, flag: &mut bool, what: &str) {
 #[derive(Default)]
 pub struct KeyframeEditor {
     pub open: bool,
-    animated_only: bool,
+    lanes: KfLanes,
+}
+/// State of a keyframe lanes + value graph widget.
+#[derive(Default)]
+pub struct KfLanes {
+    pub animated_only: bool,
     sel: Option<(usize, usize)>,
-    graph: bool,
+    pub graph: bool,
     drag: Option<(usize, usize)>,
 }
+
+/// After Effects-style keyframe lanes with an optional value graph for a list
+/// of properties. `local` / `dur` are in the properties' own time; returns a
+/// time to seek to.
+pub(super) fn kf_lanes(ui: &mut egui::Ui, st: &mut KfLanes, props: &mut [(String, &mut Anim)], local: f64, dur: f64, fps: f64) -> Option<f64> {
+    let mut seek: Option<f64> = None;
+    let dur = dur.max(1e-3);
+    // selected key controls
+    if let Some((pi, ki)) = st.sel {
+        if let Some((name, a)) = props.get_mut(pi) {
+            if ki < a.keys.len() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{name} — key at {:.2}s", a.keys[ki].t)).color(theme::ORANGE));
+                    ui.label("Value");
+                    ui.add(egui::DragValue::new(&mut a.keys[ki].v).speed(0.1));
+                    ui.label("Interpolation");
+                    egui::ComboBox::from_id_salt("kfe-ease").selected_text(a.keys[ki].easing.label()).show_ui(ui, |ui| {
+                        for e in Easing::ALL {
+                            ui.selectable_value(&mut a.keys[ki].easing, e, e.label());
+                        }
+                    });
+                    if ui.button("🗑 Delete key").clicked() {
+                        a.keys.remove(ki);
+                        st.sel = None;
+                    }
+                });
+            } else {
+                st.sel = None;
+            }
+        }
+    }
+    ui.separator();
+    let label_w = 260.0;
+    let row_h = 22.0;
+    let graph_h = if st.graph { 170.0 } else { 0.0 };
+    egui::ScrollArea::vertical().max_height((ui.available_height() - graph_h - 8.0).max(80.0)).auto_shrink([false, false]).show(ui, |ui| {
+        let full_w = ui.available_width();
+        let lane_w = (full_w - label_w - 8.0).max(100.0);
+        // ruler
+        let (rr, rresp) = ui.allocate_exact_size(vec2(full_w, 20.0), Sense::click_and_drag());
+        let lane_x0 = rr.min.x + label_w;
+        let tx = |t: f64| lane_x0 + (t / dur) as f32 * lane_w;
+        let p = ui.painter();
+        p.rect_filled(Rect::from_min_max(pos2(lane_x0, rr.min.y), rr.max), 2.0, theme::bg0());
+        let steps = 10;
+        for i in 0..=steps {
+            let t = dur * i as f64 / steps as f64;
+            let x = tx(t);
+            p.line_segment([pos2(x, rr.max.y - 6.0), pos2(x, rr.max.y)], Stroke::new(1.0, theme::text_dim()));
+            p.text(pos2(x + 2.0, rr.min.y + 2.0), egui::Align2::LEFT_TOP, format!("{:.1}", t), egui::FontId::monospace(9.5), theme::text_dim());
+        }
+        if (rresp.clicked() || rresp.dragged()) && rresp.interact_pointer_pos().map(|p| p.x >= lane_x0).unwrap_or(false) {
+            let px = rresp.interact_pointer_pos().unwrap().x;
+            seek = Some(((px - lane_x0) / lane_w).clamp(0.0, 1.0) as f64 * dur);
+        }
+        let phx = tx(local);
+        for (pi, (name, a)) in props.iter_mut().enumerate() {
+            if st.animated_only && !a.animated() {
+                continue;
+            }
+            let (row, _) = ui.allocate_exact_size(vec2(full_w, row_h), Sense::hover());
+            let lane = Rect::from_min_max(pos2(lane_x0, row.min.y + 1.0), pos2(lane_x0 + lane_w, row.max.y - 1.0));
+            let p = ui.painter().clone();
+            let selected_row = st.sel.map(|s| s.0) == Some(pi);
+            p.rect_filled(lane, 2.0, if selected_row { theme::bg3() } else { theme::bg0() });
+            if a.animated() && a.keys.len() >= 2 {
+                // span bar between first and last key, like AE
+                let (k0, k1) = (a.keys[0].t, a.keys[a.keys.len() - 1].t);
+                p.rect_filled(Rect::from_min_max(pos2(tx(k0), lane.center().y - 2.0), pos2(tx(k1), lane.center().y + 2.0)), 1.0, theme::accent_dim());
+            }
+            // label + stopwatch + value
+            let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(row.min, pos2(lane_x0 - 6.0, row.max.y))));
+            lui.horizontal(|ui| {
+                let sw = RichText::new("⏱").color(if a.animated() { theme::accent() } else { theme::text_dim() });
+                if ui.add(egui::Button::new(sw).frame(false)).on_hover_text("Stopwatch").clicked() {
+                    a.toggle_stopwatch(local);
+                }
+                ui.add_sized([150.0, 18.0], egui::Label::new(RichText::new(name.as_str()).size(11.5)).truncate());
+                let mut v = a.base(local);
+                if ui.add(egui::DragValue::new(&mut v).speed(0.1).max_decimals(2)).changed() {
+                    a.set(local, v);
+                }
+            });
+            // lane interaction
+            let lresp = ui.interact(lane, ui.scope_id().with(("kfl", pi)), Sense::click_and_drag());
+            for (ki, k) in a.keys.iter().enumerate() {
+                let x = tx(k.t);
+                let y = lane.center().y;
+                let sel = st.sel == Some((pi, ki));
+                let col = if sel { Color32::WHITE } else if k.easing == Easing::Hold { Color32::from_rgb(230, 80, 80) } else if k.easing == Easing::Linear { theme::ORANGE } else { Color32::from_rgb(120, 200, 255) };
+                let pts = vec![pos2(x, y - 6.0), pos2(x + 6.0, y), pos2(x, y + 6.0), pos2(x - 6.0, y)];
+                p.add(egui::Shape::convex_polygon(pts, col, Stroke::new(1.0, Color32::BLACK)));
+            }
+            if let Some(pos) = lresp.interact_pointer_pos() {
+                let hit = a.keys.iter().position(|k| (tx(k.t) - pos.x).abs() < 7.0);
+                if lresp.drag_started() {
+                    if let Some(ki) = hit {
+                        st.drag = Some((pi, ki));
+                        st.sel = Some((pi, ki));
+                    }
+                }
+                if lresp.dragged() {
+                    if let Some((dpi, dki)) = st.drag {
+                        if dpi == pi && dki < a.keys.len() {
+                            let t = ((pos.x - lane_x0) / lane_w).clamp(0.0, 1.0) as f64 * dur;
+                            let t = (t * fps).round() / fps;
+                            a.keys[dki].t = t;
+                            // keep keys sorted and follow the dragged one
+                            let moved = a.keys[dki];
+                            a.keys.sort_by(|x, y| x.t.partial_cmp(&y.t).unwrap());
+                            let ni = a.keys.iter().position(|k| *k == moved).unwrap_or(dki);
+                            st.drag = Some((pi, ni));
+                            st.sel = Some((pi, ni));
+                        }
+                    }
+                }
+                if lresp.clicked() {
+                    match hit {
+                        Some(ki) => st.sel = Some((pi, ki)),
+                        None => seek = Some(((pos.x - lane_x0) / lane_w).clamp(0.0, 1.0) as f64 * dur),
+                    }
+                }
+                if lresp.double_clicked() && hit.is_none() {
+                    let t = (((pos.x - lane_x0) / lane_w).clamp(0.0, 1.0) as f64 * dur * fps).round() / fps;
+                    let v = a.eval(t);
+                    a.set_key(t, v);
+                }
+                if lresp.secondary_clicked() {
+                    if let Some(ki) = hit {
+                        a.keys.remove(ki);
+                        st.sel = None;
+                    }
+                }
+            }
+            if lresp.drag_stopped() {
+                st.drag = None;
+            }
+            p.line_segment([pos2(phx, lane.min.y), pos2(phx, lane.max.y)], Stroke::new(1.0, theme::PLAYHEAD));
+        }
+    });
+    // value graph of the selected property
+    if st.graph {
+        let (gr, gresp) = ui.allocate_exact_size(vec2(ui.available_width(), 160.0), Sense::click_and_drag());
+        let p = ui.painter();
+        p.rect_filled(gr, 4.0, theme::bg0());
+        let Some((pi, _)) = st.sel.or_else(|| props.iter().position(|(_, a)| a.animated()).map(|i| (i, 0))) else {
+            p.text(gr.center(), egui::Align2::CENTER_CENTER, "Select a keyframe to see its property graph", egui::FontId::proportional(13.0), theme::text_dim());
+            return seek;
+        };
+        let (name, a) = &mut props[pi];
+        let n = 200;
+        let vals: Vec<f32> = (0..=n).map(|i| a.eval(dur * i as f64 / n as f64)).collect();
+        let (mut lo, mut hi) = vals.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+        for k in &a.keys {
+            lo = lo.min(k.v);
+            hi = hi.max(k.v);
+        }
+        if (hi - lo).abs() < 1e-3 {
+            lo -= 1.0;
+            hi += 1.0;
+        }
+        let pad = (hi - lo) * 0.1;
+        let (lo, hi) = (lo - pad, hi + pad);
+        let to = |t: f64, v: f32| pos2(gr.min.x + (t / dur) as f32 * gr.width(), gr.max.y - (v - lo) / (hi - lo) * gr.height());
+        let line: Vec<Pos2> = vals.iter().enumerate().map(|(i, v)| to(dur * i as f64 / n as f64, *v)).collect();
+        p.add(egui::Shape::line(line, Stroke::new(2.0, theme::accent())));
+        for k in &a.keys {
+            p.circle_filled(to(k.t, k.v), 5.0, theme::ORANGE);
+        }
+        p.text(gr.min + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, format!("{name}   ({lo:.1} … {hi:.1})"), egui::FontId::proportional(11.0), theme::text_dim());
+        let phx = to(local, 0.0).x;
+        p.line_segment([pos2(phx, gr.min.y), pos2(phx, gr.max.y)], Stroke::new(1.0, theme::PLAYHEAD));
+        // drag key values / times in the graph
+        if let Some(pos) = gresp.interact_pointer_pos() {
+            if gresp.drag_started() {
+                if let Some(ki) = a.keys.iter().position(|k| to(k.t, k.v).distance(pos) < 9.0) {
+                    st.drag = Some((pi, ki));
+                    st.sel = Some((pi, ki));
+                }
+            }
+            if gresp.dragged() {
+                if let Some((dpi, dki)) = st.drag {
+                    if dpi == pi && dki < a.keys.len() {
+                        let v = lo + (gr.max.y - pos.y) / gr.height() * (hi - lo);
+                        a.keys[dki].v = v;
+                    }
+                }
+            }
+        }
+        if gresp.drag_stopped() {
+            st.drag = None;
+        }
+    }
+    seek
+}
+
 
 /// Every animatable property of a clip, in display order.
 fn clip_props(c: &mut Clip) -> Vec<(String, &mut Anim)> {
@@ -134,197 +337,14 @@ pub fn keyframe_editor(app: &mut App, ctx: &egui::Context) {
         let local = (playhead - start).clamp(0.0, dur);
         ui.horizontal(|ui| {
             ui.label(RichText::new(&c.name).strong());
-            ui.label(RichText::new(format!("{:.2}s long • playhead {:.2}s", dur, local)).color(theme::text_dim()));
+            ui.label(RichText::new(format!("{} long • playhead {}", crate::model::timecode(dur, fps), crate::model::timecode(local, fps))).color(theme::text_dim()));
             ui.separator();
-            ui.checkbox(&mut ed.animated_only, "Animated only");
-            ui.toggle_value(&mut ed.graph, "📈 Value graph");
+            ui.checkbox(&mut ed.lanes.animated_only, "Animated only");
+            ui.toggle_value(&mut ed.lanes.graph, "📈 Value graph");
         });
         let mut props = clip_props(c);
-        // selected key controls
-        if let Some((pi, ki)) = ed.sel {
-            if let Some((name, a)) = props.get_mut(pi) {
-                if ki < a.keys.len() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{name} — key at {:.2}s", a.keys[ki].t)).color(theme::ORANGE));
-                        ui.label("Value");
-                        ui.add(egui::DragValue::new(&mut a.keys[ki].v).speed(0.1));
-                        ui.label("Interpolation");
-                        egui::ComboBox::from_id_salt("kfe-ease").selected_text(a.keys[ki].easing.label()).show_ui(ui, |ui| {
-                            for e in Easing::ALL {
-                                ui.selectable_value(&mut a.keys[ki].easing, e, e.label());
-                            }
-                        });
-                        if ui.button("🗑 Delete key").clicked() {
-                            a.keys.remove(ki);
-                            ed.sel = None;
-                        }
-                    });
-                } else {
-                    ed.sel = None;
-                }
-            }
-        }
-        ui.separator();
-        let label_w = 260.0;
-        let row_h = 22.0;
-        let graph_h = if ed.graph { 170.0 } else { 0.0 };
-        egui::ScrollArea::vertical().max_height((ui.available_height() - graph_h - 8.0).max(80.0)).auto_shrink([false, false]).show(ui, |ui| {
-            let full_w = ui.available_width();
-            let lane_w = (full_w - label_w - 8.0).max(100.0);
-            // ruler
-            let (rr, rresp) = ui.allocate_exact_size(vec2(full_w, 20.0), Sense::click_and_drag());
-            let lane_x0 = rr.min.x + label_w;
-            let tx = |t: f64| lane_x0 + (t / dur) as f32 * lane_w;
-            let p = ui.painter();
-            p.rect_filled(Rect::from_min_max(pos2(lane_x0, rr.min.y), rr.max), 2.0, theme::bg0());
-            let steps = 10;
-            for i in 0..=steps {
-                let t = dur * i as f64 / steps as f64;
-                let x = tx(t);
-                p.line_segment([pos2(x, rr.max.y - 6.0), pos2(x, rr.max.y)], Stroke::new(1.0, theme::text_dim()));
-                p.text(pos2(x + 2.0, rr.min.y + 2.0), egui::Align2::LEFT_TOP, format!("{:.1}", t), egui::FontId::monospace(9.5), theme::text_dim());
-            }
-            if (rresp.clicked() || rresp.dragged()) && rresp.interact_pointer_pos().map(|p| p.x >= lane_x0).unwrap_or(false) {
-                let px = rresp.interact_pointer_pos().unwrap().x;
-                seek = Some(start + ((px - lane_x0) / lane_w).clamp(0.0, 1.0) as f64 * dur);
-            }
-            let phx = tx(local);
-            for (pi, (name, a)) in props.iter_mut().enumerate() {
-                if ed.animated_only && !a.animated() {
-                    continue;
-                }
-                let (row, _) = ui.allocate_exact_size(vec2(full_w, row_h), Sense::hover());
-                let lane = Rect::from_min_max(pos2(lane_x0, row.min.y + 1.0), pos2(lane_x0 + lane_w, row.max.y - 1.0));
-                let p = ui.painter().clone();
-                let selected_row = ed.sel.map(|s| s.0) == Some(pi);
-                p.rect_filled(lane, 2.0, if selected_row { theme::bg3() } else { theme::bg0() });
-                if a.animated() && a.keys.len() >= 2 {
-                    // span bar between first and last key, like AE
-                    let (k0, k1) = (a.keys[0].t, a.keys[a.keys.len() - 1].t);
-                    p.rect_filled(Rect::from_min_max(pos2(tx(k0), lane.center().y - 2.0), pos2(tx(k1), lane.center().y + 2.0)), 1.0, theme::accent_dim());
-                }
-                // label + stopwatch + value
-                let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(row.min, pos2(lane_x0 - 6.0, row.max.y))));
-                lui.horizontal(|ui| {
-                    let sw = RichText::new("⏱").color(if a.animated() { theme::accent() } else { theme::text_dim() });
-                    if ui.add(egui::Button::new(sw).frame(false)).on_hover_text("Stopwatch").clicked() {
-                        a.toggle_stopwatch(local);
-                    }
-                    ui.add_sized([150.0, 18.0], egui::Label::new(RichText::new(name.as_str()).size(11.5)).truncate());
-                    let mut v = a.base(local);
-                    if ui.add(egui::DragValue::new(&mut v).speed(0.1).max_decimals(2)).changed() {
-                        a.set(local, v);
-                    }
-                });
-                // lane interaction
-                let lresp = ui.interact(lane, ui.scope_id().with(("kfl", pi)), Sense::click_and_drag());
-                for (ki, k) in a.keys.iter().enumerate() {
-                    let x = tx(k.t);
-                    let y = lane.center().y;
-                    let sel = ed.sel == Some((pi, ki));
-                    let col = if sel { Color32::WHITE } else if k.easing == Easing::Hold { Color32::from_rgb(230, 80, 80) } else if k.easing == Easing::Linear { theme::ORANGE } else { Color32::from_rgb(120, 200, 255) };
-                    let pts = vec![pos2(x, y - 6.0), pos2(x + 6.0, y), pos2(x, y + 6.0), pos2(x - 6.0, y)];
-                    p.add(egui::Shape::convex_polygon(pts, col, Stroke::new(1.0, Color32::BLACK)));
-                }
-                if let Some(pos) = lresp.interact_pointer_pos() {
-                    let hit = a.keys.iter().position(|k| (tx(k.t) - pos.x).abs() < 7.0);
-                    if lresp.drag_started() {
-                        if let Some(ki) = hit {
-                            ed.drag = Some((pi, ki));
-                            ed.sel = Some((pi, ki));
-                        }
-                    }
-                    if lresp.dragged() {
-                        if let Some((dpi, dki)) = ed.drag {
-                            if dpi == pi && dki < a.keys.len() {
-                                let t = ((pos.x - lane_x0) / lane_w).clamp(0.0, 1.0) as f64 * dur;
-                                let t = (t * fps).round() / fps;
-                                a.keys[dki].t = t;
-                                // keep keys sorted and follow the dragged one
-                                let moved = a.keys[dki];
-                                a.keys.sort_by(|x, y| x.t.partial_cmp(&y.t).unwrap());
-                                let ni = a.keys.iter().position(|k| *k == moved).unwrap_or(dki);
-                                ed.drag = Some((pi, ni));
-                                ed.sel = Some((pi, ni));
-                            }
-                        }
-                    }
-                    if lresp.clicked() {
-                        match hit {
-                            Some(ki) => ed.sel = Some((pi, ki)),
-                            None => seek = Some(start + ((pos.x - lane_x0) / lane_w).clamp(0.0, 1.0) as f64 * dur),
-                        }
-                    }
-                    if lresp.double_clicked() && hit.is_none() {
-                        let t = (((pos.x - lane_x0) / lane_w).clamp(0.0, 1.0) as f64 * dur * fps).round() / fps;
-                        let v = a.eval(t);
-                        a.set_key(t, v);
-                    }
-                    if lresp.secondary_clicked() {
-                        if let Some(ki) = hit {
-                            a.keys.remove(ki);
-                            ed.sel = None;
-                        }
-                    }
-                }
-                if lresp.drag_stopped() {
-                    ed.drag = None;
-                }
-                p.line_segment([pos2(phx, lane.min.y), pos2(phx, lane.max.y)], Stroke::new(1.0, theme::PLAYHEAD));
-            }
-        });
-        // value graph of the selected property
-        if ed.graph {
-            let (gr, gresp) = ui.allocate_exact_size(vec2(ui.available_width(), 160.0), Sense::click_and_drag());
-            let p = ui.painter();
-            p.rect_filled(gr, 4.0, theme::bg0());
-            let Some((pi, _)) = ed.sel.or_else(|| props.iter().position(|(_, a)| a.animated()).map(|i| (i, 0))) else {
-                p.text(gr.center(), egui::Align2::CENTER_CENTER, "Select a keyframe to see its property graph", egui::FontId::proportional(13.0), theme::text_dim());
-                return;
-            };
-            let (name, a) = &mut props[pi];
-            let n = 200;
-            let vals: Vec<f32> = (0..=n).map(|i| a.eval(dur * i as f64 / n as f64)).collect();
-            let (mut lo, mut hi) = vals.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
-            for k in &a.keys {
-                lo = lo.min(k.v);
-                hi = hi.max(k.v);
-            }
-            if (hi - lo).abs() < 1e-3 {
-                lo -= 1.0;
-                hi += 1.0;
-            }
-            let pad = (hi - lo) * 0.1;
-            let (lo, hi) = (lo - pad, hi + pad);
-            let to = |t: f64, v: f32| pos2(gr.min.x + (t / dur) as f32 * gr.width(), gr.max.y - (v - lo) / (hi - lo) * gr.height());
-            let line: Vec<Pos2> = vals.iter().enumerate().map(|(i, v)| to(dur * i as f64 / n as f64, *v)).collect();
-            p.add(egui::Shape::line(line, Stroke::new(2.0, theme::accent())));
-            for k in &a.keys {
-                p.circle_filled(to(k.t, k.v), 5.0, theme::ORANGE);
-            }
-            p.text(gr.min + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, format!("{name}   ({lo:.1} … {hi:.1})"), egui::FontId::proportional(11.0), theme::text_dim());
-            let phx = to(local, 0.0).x;
-            p.line_segment([pos2(phx, gr.min.y), pos2(phx, gr.max.y)], Stroke::new(1.0, theme::PLAYHEAD));
-            // drag key values / times in the graph
-            if let Some(pos) = gresp.interact_pointer_pos() {
-                if gresp.drag_started() {
-                    if let Some(ki) = a.keys.iter().position(|k| to(k.t, k.v).distance(pos) < 9.0) {
-                        ed.drag = Some((pi, ki));
-                        ed.sel = Some((pi, ki));
-                    }
-                }
-                if gresp.dragged() {
-                    if let Some((dpi, dki)) = ed.drag {
-                        if dpi == pi && dki < a.keys.len() {
-                            let v = lo + (gr.max.y - pos.y) / gr.height() * (hi - lo);
-                            a.keys[dki].v = v;
-                        }
-                    }
-                }
-            }
-            if gresp.drag_stopped() {
-                ed.drag = None;
-            }
+        if let Some(t) = kf_lanes(ui, &mut ed.lanes, &mut props, local, dur, fps) {
+            seek = Some(start + t);
         }
         ui.label(RichText::new("Click a lane to move the playhead, double-click to add a key, drag keys to retime, right-click a key to delete. Colours: orange = linear, blue = eased, red = hold.").small().color(theme::text_dim()));
     });
@@ -801,30 +821,51 @@ pub fn particle_creator(app: &mut App, ctx: &egui::Context) {
 
 /// Window menu entries.
 pub fn window_menu(app: &mut App, ui: &mut egui::Ui) {
-    ui.label(RichText::new("Separate windows").small().color(theme::text_dim()));
-    let u = &mut app.config.ui;
-    ui.checkbox(&mut u.undock_library, "🗗 Library");
-    ui.checkbox(&mut u.undock_inspector, "🗗 Properties");
-    ui.checkbox(&mut u.undock_preview, "🗗 Monitor");
-    ui.checkbox(&mut u.undock_timeline, "🗗 Timeline");
-    ui.checkbox(&mut u.undock_mixer, "🗗 Audio Mixer");
-    if ui.button("Dock everything").clicked() {
-        u.undock_library = false;
-        u.undock_inspector = false;
-        u.undock_preview = false;
-        u.undock_timeline = false;
-        u.undock_mixer = false;
+    use super::dock::{self, Pane};
+    ui.label(RichText::new("Panels").small().color(theme::text_dim()));
+    for p in Pane::ALL {
+        let mut v = dock::is_visible(app, p);
+        if ui.checkbox(&mut v, p.name()).changed() {
+            dock::set_visible(app, p, v);
+        }
+    }
+    ui.separator();
+    ui.label(RichText::new("Separate windows (movable to other screens)").small().color(theme::text_dim()));
+    for p in Pane::ALL {
+        let mut popped = *p.popped(&mut app.config.ui);
+        if ui.checkbox(&mut popped, format!("🗗 {}", p.name())).changed() {
+            if popped {
+                app.dock_closed.retain(|x| *x != p);
+            }
+            *p.popped(&mut app.config.ui) = popped;
+        }
+    }
+    if ui.button("🗖 Dock all windows back").clicked() {
+        for p in Pane::ALL {
+            *p.popped(&mut app.config.ui) = false;
+        }
         ui.close();
     }
+    ui.separator();
+    ui.menu_button("Workspace layout", |ui| {
+        for (i, name) in dock::LAYOUTS.iter().enumerate() {
+            if ui.button(*name).clicked() {
+                app.pending_layout = Some(i);
+                ui.close();
+            }
+        }
+    });
     ui.separator();
     ui.label(RichText::new("Tools").small().color(theme::text_dim()));
     ui.checkbox(&mut app.kf_editor.open, "📈 Keyframe Editor");
     ui.checkbox(&mut app.lut.open, "🌈 LUT Creator");
     ui.checkbox(&mut app.pcreator.open, "💫 Particle Creator");
     ui.checkbox(&mut app.tcreator.open, "🔀 Transition Creator");
+    ui.separator();
+    ui.label(RichText::new("Tip: drag a tab to any edge to dock it there, or out of the window to give it its own window.").small().color(theme::text_dim()));
 }
 
-fn sample_img() -> Img {
+pub(super) fn sample_img() -> Img {
     let (w, h) = (640usize, 360usize);
     let mut im = Img::new(w, h);
     for y in 0..h {

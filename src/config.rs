@@ -57,6 +57,8 @@ pub struct UiPrefs {
     pub show_library: bool,
     pub show_inspector: bool,
     pub show_status_bar: bool,
+    /// Frame-rate meter over the preview while playing.
+    pub show_fps: bool,
     pub show_toolbar_labels: bool,
     pub timeline_height: f32,
     pub library_width: f32,
@@ -77,6 +79,10 @@ pub struct UiPrefs {
     pub undock_preview: bool,
     pub undock_timeline: bool,
     pub undock_mixer: bool,
+    #[serde(default)]
+    pub undock_scopes: bool,
+    #[serde(default)]
+    pub undock_subtitles: bool,
 }
 
 pub const LAYOUT_VERSION: u32 = 2;
@@ -93,6 +99,7 @@ impl Default for UiPrefs {
             show_library: true,
             show_inspector: true,
             show_status_bar: true,
+            show_fps: true,
             show_toolbar_labels: false,
             timeline_height: BIG_TIMELINE,
             library_width: 500.0,
@@ -108,6 +115,8 @@ impl Default for UiPrefs {
             undock_preview: false,
             undock_timeline: false,
             undock_mixer: false,
+            undock_scopes: false,
+            undock_subtitles: false,
         }
     }
 }
@@ -194,11 +203,39 @@ pub struct AppConfig {
     pub custom_transitions: Vec<(String, crate::transitions::CustomTransition)>,
     /// User particle presets from the Particle designer.
     pub particle_presets: Vec<(String, crate::particles::ParticleSystem)>,
+    /// User motion-graphic templates from the Motion Designer.
+    pub motion_templates: Vec<(String, crate::motion::MotionGraphic)>,
+    /// User effect chains from the Effects Creator.
+    pub effect_presets: Vec<(String, Vec<crate::effects::Effect>)>,
     pub ui: UiPrefs,
     pub edit: EditPrefs,
     pub audio: AudioPrefs,
     /// Action id → key bindings ("Ctrl+Shift+Z"). Missing actions use defaults.
     pub keymap: BTreeMap<String, Vec<String>>,
+    /// Extra OpenFX plugin folders (besides the standard ones).
+    pub ofx_dirs: Vec<PathBuf>,
+    /// Don't scan for OpenFX plugins at start-up.
+    pub ofx_no_autoscan: bool,
+    /// Online stock libraries.
+    pub stock: StockPrefs,
+    /// Proxy media for smooth editing.
+    pub proxy: crate::proxy::ProxyPrefs,
+    /// Discord Rich Presence.
+    pub discord: crate::discord::DiscordPrefs,
+    /// Hardware acceleration (GPU decoding and encoding).
+    pub hw: crate::hwaccel::HwPrefs,
+    /// Timeline cache (render preview) settings.
+    pub tcache: crate::timeline_cache::CachePrefs,
+}
+
+/// Online stock media settings. The API keys are the user's own (free) keys.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StockPrefs {
+    pub pexels_key: String,
+    pub pixabay_key: String,
+    /// Where downloads go (default: "Stock media" next to the project).
+    pub folder: Option<PathBuf>,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -207,12 +244,12 @@ pub fn config_dir() -> PathBuf {
     }
     if cfg!(windows) {
         if let Some(a) = std::env::var_os("APPDATA") {
-            return PathBuf::from(a).join("MotionSmith");
+            return PathBuf::from(a).join("Motionsmith");
         }
     }
     if let Some(h) = std::env::var_os("HOME") {
         if cfg!(target_os = "macos") {
-            return PathBuf::from(h).join("Library/Application Support/MotionSmith");
+            return PathBuf::from(h).join("Library/Application Support/Motionsmith");
         }
         return PathBuf::from(h).join(".config/motionsmith");
     }

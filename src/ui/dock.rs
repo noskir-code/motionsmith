@@ -3,7 +3,7 @@
 //! popped out into its own OS window. The layout is saved between sessions.
 
 use super::{App, theme};
-use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+use egui_dock::{DockArea, DockState, NodeIndex, Style, SurfaceIndex, TabViewer};
 use eframe::egui::{self, RichText, WidgetText};
 use serde::{Deserialize, Serialize};
 
@@ -14,10 +14,12 @@ pub enum Pane {
     Properties,
     Timeline,
     Mixer,
+    Scopes,
+    Subtitles,
 }
 
 impl Pane {
-    pub const ALL: [Pane; 5] = [Pane::Library, Pane::Monitor, Pane::Properties, Pane::Timeline, Pane::Mixer];
+    pub const ALL: [Pane; 7] = [Pane::Library, Pane::Monitor, Pane::Properties, Pane::Timeline, Pane::Mixer, Pane::Scopes, Pane::Subtitles];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -26,6 +28,8 @@ impl Pane {
             Pane::Properties => "⚙  Properties",
             Pane::Timeline => "☰  Timeline",
             Pane::Mixer => "🔉  Audio Mixer",
+            Pane::Scopes => "📊  Scopes",
+            Pane::Subtitles => "💬  Subtitles",
         }
     }
 
@@ -36,6 +40,8 @@ impl Pane {
             Pane::Properties => "Properties",
             Pane::Timeline => "Timeline",
             Pane::Mixer => "Audio Mixer",
+            Pane::Scopes => "Scopes",
+            Pane::Subtitles => "Subtitles",
         }
     }
 
@@ -47,17 +53,43 @@ impl Pane {
             Pane::Properties => &mut u.undock_inspector,
             Pane::Timeline => &mut u.undock_timeline,
             Pane::Mixer => &mut u.undock_mixer,
+            Pane::Scopes => &mut u.undock_scopes,
+            Pane::Subtitles => &mut u.undock_subtitles,
         }
     }
 }
 
-pub const LAYOUTS: [&str; 6] = [
+pub const LAYOUTS: [&str; 11] = [
     "Default (big timeline)",
     "Large monitor",
     "Huge timeline",
     "Mirrored (library right)",
     "Compact (laptop)",
     "Tabbed panels",
+    "Premiere Pro style (Editing)",
+    "After Effects style (Composition)",
+    "Pinnacle Studio style (Classic)",
+    "Color grading (with scopes)",
+    "Audio mixing",
+];
+
+/// Named workspaces (top-bar switcher): layout, library room, Properties tab.
+pub struct Workspace {
+    pub name: &'static str,
+    pub layout: usize,
+    pub room: Option<super::Room>,
+    pub hint: &'static str,
+}
+
+pub const WORKSPACES: [Workspace; 8] = [
+    Workspace { name: "Editing", layout: 0, room: Some(super::Room::Media), hint: "Default Motionsmith workspace" },
+    Workspace { name: "Premiere Pro", layout: 6, room: Some(super::Room::Media), hint: "Effect Controls & Program top, Project & Timeline bottom" },
+    Workspace { name: "After Effects", layout: 7, room: Some(super::Room::Effects), hint: "Project left, Composition centre, Effects & Presets right, Timeline bottom" },
+    Workspace { name: "Pinnacle Studio", layout: 8, room: Some(super::Room::Media), hint: "Big library and player on top, timeline below" },
+    Workspace { name: "Color", layout: 9, room: Some(super::Room::Effects), hint: "Scopes, monitor and grading controls" },
+    Workspace { name: "Effects", layout: 7, room: Some(super::Room::Effects), hint: "Effects, looks and transitions" },
+    Workspace { name: "Motion", layout: 7, room: Some(super::Room::Animate), hint: "Animations and motion graphics" },
+    Workspace { name: "Audio", layout: 10, room: Some(super::Room::Mixer), hint: "Mixer, audio effects and repair" },
 ];
 
 /// Build one of the preset workspaces.
@@ -70,29 +102,58 @@ pub fn layout(preset: usize) -> DockState<Pane> {
         1 => {
             // big monitor: library+properties tabbed on the left
             let [top, _] = t.split_below(root, 0.64, vec![Timeline]);
-            t.split_left(top, 0.72, vec![Library, Properties]);
+            t.split_left(top, 0.30, vec![Library, Properties]);
         }
         2 => {
             let [top, _] = t.split_below(root, 0.36, vec![Timeline]);
-            let [mon, _] = t.split_left(top, 0.70, vec![Library]);
+            let [mon, _] = t.split_left(top, 0.30, vec![Library]);
             t.split_right(mon, 0.68, vec![Properties]);
         }
         3 => {
             let [top, _] = t.split_below(root, 0.50, vec![Timeline]);
-            let [mon, _] = t.split_left(top, 0.76, vec![Properties]);
+            let [mon, _] = t.split_left(top, 0.24, vec![Properties]);
             t.split_right(mon, 0.66, vec![Library]);
         }
         4 => {
             let [top, _] = t.split_below(root, 0.55, vec![Timeline]);
-            t.split_left(top, 0.62, vec![Library, Properties, Mixer]);
+            t.split_left(top, 0.38, vec![Library, Properties, Mixer]);
         }
         5 => {
             let [top, _] = t.split_below(root, 0.52, vec![Timeline, Mixer]);
-            t.split_left(top, 0.6, vec![Library, Properties]);
+            t.split_left(top, 0.4, vec![Library, Properties]);
+        }
+        6 => {
+            // Premiere Pro: [Effect Controls | Program] over [Project | Timeline]
+            let [top, bottom] = t.split_below(root, 0.52, vec![Timeline]);
+            t.split_left(top, 0.36, vec![Properties, Scopes]);
+            t.split_left(bottom, 0.30, vec![Library, Mixer]);
+        }
+        7 => {
+            // After Effects: Project | Composition | Effects & Presets, timeline below
+            let [top, _] = t.split_below(root, 0.58, vec![Timeline]);
+            let [mon, _] = t.split_left(top, 0.22, vec![Library]);
+            t.split_right(mon, 0.72, vec![Properties]);
+        }
+        8 => {
+            // Pinnacle Studio: library and player side by side, timeline below
+            let [top, _] = t.split_below(root, 0.55, vec![Timeline]);
+            t.split_left(top, 0.5, vec![Library, Properties]);
+        }
+        9 => {
+            // colour: monitor + scopes, grading controls on the right
+            let [top, _] = t.split_below(root, 0.62, vec![Timeline]);
+            let [mon, _] = t.split_right(top, 0.62, vec![Properties]);
+            let [_, sc] = t.split_below(mon, 0.6, vec![Scopes]);
+            t.split_left(sc, 0.5, vec![Library]);
+        }
+        10 => {
+            let [top, _] = t.split_below(root, 0.45, vec![Timeline]);
+            let [mon, _] = t.split_left(top, 0.32, vec![Library]);
+            t.split_right(mon, 0.45, vec![Mixer, Properties]);
         }
         _ => {
             let [top, _] = t.split_below(root, 0.50, vec![Timeline]);
-            let [mon, _] = t.split_left(top, 0.72, vec![Library]);
+            let [mon, _] = t.split_left(top, 0.30, vec![Library]);
             t.split_right(mon, 0.66, vec![Properties]);
         }
     }
@@ -142,7 +203,7 @@ pub fn insert(d: &mut DockState<Pane>, p: Pane) {
             t.split_below(root, 0.55, vec![p]);
         }
         Pane::Library => {
-            t.split_left(root, 0.74, vec![p]);
+            t.split_left(root, 0.26, vec![p]);
         }
         Pane::Properties => {
             t.split_right(root, 0.76, vec![p]);
@@ -150,7 +211,7 @@ pub fn insert(d: &mut DockState<Pane>, p: Pane) {
         Pane::Monitor => {
             t.split_above(root, 0.45, vec![p]);
         }
-        Pane::Mixer => {
+        Pane::Mixer | Pane::Scopes | Pane::Subtitles => {
             t.push_to_focused_leaf(p);
         }
     }
@@ -183,6 +244,12 @@ impl TabViewer for Viewer<'_> {
             Pane::Timeline => super::timeline::show(app, ui),
             Pane::Mixer => {
                 egui::Frame::new().inner_margin(egui::Margin::same(8)).show(ui, |ui| super::library::mixer_room(app, ui));
+            }
+            Pane::Scopes => {
+                egui::Frame::new().inner_margin(egui::Margin::same(6)).show(ui, |ui| super::scopes::show(app, ui));
+            }
+            Pane::Subtitles => {
+                egui::Frame::new().inner_margin(egui::Margin::same(8)).show(ui, |ui| super::subtitles::show(app, ui));
             }
         }
     }
@@ -262,6 +329,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if let Some(p) = popout {
         *p.popped(&mut app.config.ui) = true;
         remove(&mut dock, p);
+    }
+    // A tab dragged out of the dock becomes a real OS window (movable to
+    // another screen) instead of a window trapped inside the main one.
+    let floating: Vec<Pane> = dock.iter_all_tabs().filter(|(path, _)| path.surface != SurfaceIndex::main()).map(|(_, t)| *t).collect();
+    for p in &floating {
+        *p.popped(&mut app.config.ui) = true;
+        remove(&mut dock, *p);
+    }
+    if !floating.is_empty() {
+        for i in (1..dock.surfaces_count()).rev() {
+            dock.remove_surface(SurfaceIndex(i));
+        }
     }
     if dock.iter_all_tabs().next().is_none() {
         ui.centered_and_justified(|ui| ui.label(RichText::new("All panels are closed — reopen them from the Window menu").color(theme::text_dim())));

@@ -10,6 +10,8 @@ pub struct RowResult {
     pub changed: bool,
     /// Clip-local time to move the playhead to.
     pub jump: Option<f64>,
+    /// Index of an effect whose node graph should be opened.
+    pub open_graph: Option<usize>,
 }
 
 impl RowResult {
@@ -18,7 +20,31 @@ impl RowResult {
         if o.jump.is_some() {
             self.jump = o.jump;
         }
+        if o.open_graph.is_some() {
+            self.open_graph = o.open_graph;
+        }
     }
+}
+
+/// A parameter whose value is an index into `choices` (dropdown).
+pub fn choice_row(ui: &mut Ui, label: &str, anim: &mut Anim, local: f64, choices: &[&str], id: impl std::hash::Hash + std::fmt::Debug) -> RowResult {
+    let mut res = RowResult::default();
+    ui.horizontal(|ui| {
+        ui.add_space(22.0);
+        ui.add_sized([96.0, 18.0], egui::Label::new(label).truncate());
+        let cur = (anim.base(local).round().max(0.0) as usize).min(choices.len().saturating_sub(1));
+        let mut sel = cur;
+        egui::ComboBox::from_id_salt(id).selected_text(choices.get(cur).copied().unwrap_or("?")).width(170.0).show_ui(ui, |ui| {
+            for (i, c) in choices.iter().enumerate() {
+                ui.selectable_value(&mut sel, i, *c);
+            }
+        });
+        if sel != cur {
+            anim.set(local, sel as f32);
+            res.changed = true;
+        }
+    });
+    res
 }
 
 /// An After Effects–style property row:
@@ -138,6 +164,62 @@ pub fn easing_combo(ui: &mut Ui, id: &str, e: &mut Easing) -> bool {
     changed
 }
 
+/// Pick a speed curve (Linear, Ease In, Ease Out, Easy Ease, Overshoot,
+/// Bounce, Elastic) for a movement, each with a small drawing of its shape.
+pub fn curve_combo(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, e: &mut Easing, width: f32) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id).selected_text(e.label()).width(width).height(400.0).show_ui(ui, |ui| {
+        for opt in Easing::CURVES {
+            changed |= curve_item(ui, e == &opt, opt.label(), Some(opt)).on_hover_text(opt.hint()).clicked() && {
+                *e = opt;
+                true
+            };
+        }
+    });
+    changed
+}
+
+/// As `curve_combo`, with a first choice that keeps the item's own curves
+/// (`None`), named `own`.
+pub fn curve_combo_opt(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, e: &mut Option<Easing>, own: &str, width: f32) -> bool {
+    let mut changed = false;
+    let text = e.map_or(own.to_string(), |x| x.label().to_string());
+    egui::ComboBox::from_id_salt(id).selected_text(text).width(width).height(400.0).show_ui(ui, |ui| {
+        if curve_item(ui, e.is_none(), own, None).clicked() {
+            *e = None;
+            changed = true;
+        }
+        for opt in Easing::CURVES {
+            if curve_item(ui, *e == Some(opt), opt.label(), Some(opt)).on_hover_text(opt.hint()).clicked() {
+                *e = Some(opt);
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// A menu row: a tiny graph of the curve, then its name.
+fn curve_item(ui: &mut Ui, selected: bool, label: &str, curve: Option<Easing>) -> egui::Response {
+    let resp = ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(26.0, 16.0), egui::Sense::hover());
+        if let Some(c) = curve {
+            let p = ui.painter();
+            let n = 24;
+            let pts: Vec<egui::Pos2> = (0..=n)
+                .map(|i| {
+                    let x = i as f32 / n as f32;
+                    // room above and below for overshoot
+                    egui::pos2(r.min.x + x * r.width(), r.max.y - 3.0 - c.apply(x) * (r.height() - 6.0))
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, egui::Stroke::new(1.5, if selected { theme::accent() } else { theme::text_dim() })));
+        }
+        ui.add(egui::Button::selectable(selected, label))
+    });
+    resp.inner
+}
+
 /// Small rounded "tab" button used for room selection.
 pub fn tab(ui: &mut Ui, selected: bool, text: &str) -> egui::Response {
     let rt = if selected { RichText::new(text).color(Color32::WHITE).strong() } else { RichText::new(text).color(theme::text_dim()) };
@@ -145,9 +227,7 @@ pub fn tab(ui: &mut Ui, selected: bool, text: &str) -> egui::Response {
     ui.add(b)
 }
 
-pub fn fmt_dur(t: f64) -> String {
-    let t = t.max(0.0);
-    let m = (t / 60.0).floor() as i64;
-    let s = t - m as f64 * 60.0;
-    if m > 0 { format!("{m}:{s:04.1}") } else { format!("{s:.1}s") }
+/// A length as HH:MM:SS:FF at `fps` frames per second.
+pub fn fmt_dur(t: f64, fps: f64) -> String {
+    crate::model::timecode(t, if fps > 0.0 { fps } else { 30.0 })
 }

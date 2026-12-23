@@ -34,8 +34,10 @@ struct Drag {
 }
 
 impl PreviewState {
-    /// Render resolution for the preview.
-    pub fn render_size(&self, s: &ProjectSettings, q: PreviewQuality, playing: bool) -> (usize, usize) {
+    /// Render resolution for the preview. With proxies on (`proxy`), Auto
+    /// quality renders the whole picture (effects, titles, graphics) at the
+    /// proxy size too, not only the video decoding.
+    pub fn render_size(&self, s: &ProjectSettings, q: PreviewQuality, playing: bool, proxy: Option<crate::proxy::ProxySize>) -> (usize, usize) {
         let (pw, ph) = (s.width as f32, s.height as f32);
         let (dw, dh) = self.display_px;
         let fit = if dw > 1.0 && dh > 1.0 { (dw / pw).min(dh / ph).min(1.0) } else { 0.5 };
@@ -51,7 +53,11 @@ impl PreviewState {
                 }
             }
         };
-        let k = if q == PreviewQuality::Auto { k } else { k.min(fit.max(0.25)) };
+        let k = match (q, proxy) {
+            (PreviewQuality::Auto, Some(size)) => k.min(crate::proxy::dims(s.width, s.height, size).1 as f32 / ph),
+            (PreviewQuality::Auto, None) => k,
+            _ => k.min(fit.max(0.25)),
+        };
         let w = ((pw * k) as usize).max(16) & !1;
         let h = ((ph * k) as usize).max(16) & !1;
         (w, h)
@@ -73,11 +79,21 @@ fn point_in_poly(p: Pos2, poly: &[Pos2; 4]) -> bool {
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let full = ui.available_rect_before_wrap();
+    if app.lib_preview.is_some() {
+        super::lib_preview::show(app, ui, full);
+        return;
+    }
     let transport_h = app.prev.transport_h.max(70.0);
     let view = Rect::from_min_max(full.min + vec2(8.0, 8.0), pos2(full.max.x - 8.0, full.max.y - transport_h));
+    // the FPS meter gets a strip of its own above the frame, so it never covers it
+    let meter_strip = app.config.ui.show_fps.then(|| Rect::from_min_max(view.min, pos2(view.max.x, view.min.y + FPS_STRIP_H)));
+    let frame_area = match meter_strip {
+        Some(m) => Rect::from_min_max(pos2(view.min.x, m.max.y + 2.0), view.max),
+        None => view,
+    };
     let s = app.project.settings.clone();
     let aspect = s.width as f32 / s.height as f32;
-    let img_rect = super::library::fit_rect(view, aspect);
+    let img_rect = super::library::fit_rect(frame_area, aspect);
     let ppp = ui.ctx().pixels_per_point();
     app.prev.display_px = (img_rect.width() * ppp, img_rect.height() * ppp);
 
@@ -91,7 +107,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let r = Rect::from_center_size(img_rect.center(), vec2(s, s / wm.aspect_ratio()));
         painter.image(wm.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     } else if let Some(tex) = app.preview_texture() {
-        painter.image(tex.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        painter.image(tex, img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    }
+    if !app.project.subtitles.is_empty() {
+        super::subtitles::overlay(app, &painter, img_rect);
+    }
+    if let Some(strip) = meter_strip {
+        fps_strip(&painter, strip, app.meter.live().as_ref(), app.meter.summary.as_deref(), app.render_on_gpu);
     }
     if app.safe_areas {
         for (k, a) in [(0.9, 90u8), (0.8, 140u8)] {
@@ -134,12 +156,71 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
-    let sel_geom = if mask_mode { None } else { sel.as_ref().and_then(|c| {
+    let track_mode = !mask_mode && app.tracker.open && sel.as_ref().map(|c| matches!(c.source, ClipSource::Media(_)) && !c.trackers.is_empty()).unwrap_or(false);
+    if track_mode {
+        let c = sel.clone().unwrap();
+        if let Some((xf, nw, nh)) = Renderer::layer_xform(&app.project, &c, t) {
+            let map = super::designers::LayerMap { xf, nw, nh, origin: img_rect.min, k };
+            super::tracker::monitor_overlay(app, ui, &resp, &painter, &map, &c, c.local(t));
+        }
+    }
+    let faces_mode = !mask_mode && !track_mode && app.insp.tab == super::inspector::Tab::Faces && sel.as_ref().map(|c| c.face_blur.is_some()).unwrap_or(false);
+    if faces_mode {
+        let c = sel.clone().unwrap();
+        if let Some((xf, nw, nh)) = Renderer::layer_xform(&app.project, &c, t) {
+            let map = super::designers::LayerMap { xf, nw, nh, origin: img_rect.min, k };
+            super::faces::monitor_overlay(app, &painter, &map, &c, t);
+        }
+    }
+    let cutout_mode = !mask_mode && !track_mode && !faces_mode && app.insp.tab == super::inspector::Tab::Background && sel.as_ref().map(|c| c.contains(t) && matches!(c.source, ClipSource::Media(_))).unwrap_or(false);
+    if cutout_mode {
+        let c = sel.clone().unwrap();
+        if let Some((xf, nw, nh)) = Renderer::layer_xform(&app.project, &c, t) {
+            let map = super::designers::LayerMap { xf, nw, nh, origin: img_rect.min, k };
+            super::cutout::monitor_overlay(app, ui, &resp, &painter, &map, &c, t);
+        }
+    }
+    let sel_geom = if mask_mode || track_mode || faces_mode || cutout_mode { None } else { sel.as_ref().and_then(|c| {
         if app.project.track(c.track).map(|tr| tr.kind) != Some(TrackKind::Video) {
             return None;
         }
         Renderer::geometry(&app.project, c, t).map(|g| g.corners.map(to_screen))
     }) };
+    // the selected particle clip's path
+    if sel_geom.is_some()
+        && let Some(c) = sel.as_ref()
+        && let ClipSource::Particles(ps) = &c.source
+        && let Some(spec) = ps.path.as_ref().filter(|p| !p.is_empty())
+    {
+        let (pw, ph) = (app.project.settings.width as f32, app.project.settings.height as f32);
+        let s = spec.sampler(pw, ph);
+        let n = 240;
+        let pts: Vec<Pos2> = (0..=n).map(|i| to_screen(s.at(i as f32 / n as f32).0)).collect();
+        painter.add(egui::Shape::dashed_line(&pts, Stroke::new(1.5, Color32::from_rgb(120, 220, 255)), 6.0, 4.0));
+    }
+    // the selected clip's motion path (shifted by its position), and where it is on it
+    if sel_geom.is_some()
+        && let Some(c) = sel.as_ref()
+        && let Some(mp) = c.transform.path.as_ref()
+    {
+        let (pw, ph) = (app.project.settings.width as f32, app.project.settings.height as f32);
+        let local = c.local(t).clamp(0.0, c.duration);
+        let off = [c.transform.x.eval(local), c.transform.y.eval(local)];
+        let s = mp.path.sampler(pw, ph);
+        let n = 240;
+        let pts: Vec<Pos2> = (0..=n).map(|i| {
+            let q = s.at(i as f32 / n as f32).0;
+            to_screen([q[0] + off[0], q[1] + off[1]])
+        }).collect();
+        let col = Color32::from_rgb(255, 200, 60);
+        for w in pts.windows(2) {
+            if w[0].distance(w[1]) < img_rect.width() * 0.2 {
+                painter.line_segment([w[0], w[1]], Stroke::new(1.5, col.gamma_multiply(0.8)));
+            }
+        }
+        let (p, _) = mp.at(local as f32, c.duration as f32, pw, ph);
+        painter.circle_stroke(to_screen([p[0] + off[0], p[1] + off[1]]), 6.0, Stroke::new(2.0, col));
+    }
     if let Some(poly) = sel_geom {
         let stroke = Stroke::new(1.5, theme::accent());
         for i in 0..4 {
@@ -293,6 +374,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Payload::Effect(k) => format!("Apply {} to the clip under the cursor", k.label()),
                 Payload::Transition(k) => format!("Apply {} to the selected clip", k.label()),
                 Payload::CustomTransition(_) => "Apply your transition to the selected clip".to_string(),
+                Payload::EffectPreset(_) => "Apply your effect chain to the clip under the cursor".to_string(),
+                Payload::Look(i) => format!("Apply the look “{}” to the clip under the cursor", crate::effects_pro::looks().get(*i).map(|l| l.0).unwrap_or("?")),
+                Payload::Animation(i) => format!("Animate the clip under the cursor: {}", crate::animations::PRESETS.get(*i).map(|p| p.name).unwrap_or("?")),
+                Payload::Ofx(i) => format!("Apply the plugin “{}” to the clip under the cursor", crate::ofx::plugins().get(*i).map(|p| p.label.clone()).unwrap_or_default()),
+                Payload::Stock(_) => "Drop to download and add at the playhead".to_string(),
                 _ => "Drop to add at the playhead (selected track)".to_string(),
             };
             painter.rect_filled(img_rect, 0.0, theme::accent().gamma_multiply(0.18));
@@ -325,13 +411,63 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     Payload::Title(i) => super::timeline::drop_at_playhead(app, super::timeline::DropSrc::Title(*i), hp),
                     Payload::Generator(i) => super::timeline::drop_at_playhead(app, super::timeline::DropSrc::Generator(*i), hp),
                     Payload::Particles(i) => super::timeline::drop_at_playhead(app, super::timeline::DropSrc::Particles(*i), hp),
+                    Payload::Motion(i) => super::timeline::drop_at_playhead(app, super::timeline::DropSrc::Motion(*i), hp),
+                    Payload::EffectPreset(ei) => {
+                        if let Some(id) = under.or(app.selection.first().copied()) {
+                            app.apply_effect_preset(*ei, id);
+                        }
+                    }
+                    Payload::Look(i) => {
+                        if let Some(id) = under.or(app.selection.first().copied()) {
+                            app.apply_look(*i, id);
+                        }
+                    }
+                    Payload::Animation(i) => {
+                        if let Some(id) = under.or(app.selection.first().copied()) {
+                            app.apply_animation(*i, id);
+                        }
+                    }
+                    Payload::Ofx(i) => {
+                        if let Some(id) = under.or(app.selection.first().copied()) {
+                            app.apply_ofx(*i, id);
+                        }
+                    }
                     Payload::CustomTransition(ci) => {
                         if let Some(id) = app.selection.first().copied().or(under) {
                             app.apply_custom_transition(*ci, id, true);
                         }
                     }
+                    Payload::Stock(i) => {
+                        let ctx = ui.ctx().clone();
+                        super::stock::fetch(app, &ctx, *i, None, true);
+                    }
                 }
             }
+        }
+    }
+
+    // ------------------------------------------------ quick start (empty project)
+    if app.project.clips.is_empty() && egui::DragAndDrop::payload::<super::library::Payload>(ui.ctx()).is_none() {
+        let w = 520.0f32.min(img_rect.width() - 16.0);
+        let r = Rect::from_center_size(pos2(img_rect.center().x, img_rect.max.y - 44.0), vec2(w, 60.0));
+        if r.min.y > img_rect.center().y {
+            let mut qs = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Center)));
+            qs.label(RichText::new("Start your project").color(Color32::from_white_alpha(200)).strong());
+            qs.horizontal(|ui| {
+                let f1 = app.keymap.hint(super::keymap::Action::CommandPalette);
+                if ui.button("📂 Import media").on_hover_text("Or drop files anywhere on the window").clicked() {
+                    app.import_dialog();
+                }
+                if ui.button("✏ Add a title").clicked() {
+                    app.room = super::Room::Titles;
+                }
+                if ui.button("💫 Motion graphics").clicked() {
+                    app.room = super::Room::Motion;
+                }
+                if ui.button(format!("🔍 Find a tool ({f1})")).clicked() {
+                    app.palette.toggle(ui.input(|i| i.time));
+                }
+            });
         }
     }
 
@@ -411,7 +547,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui) {
         }
         // right-aligned extras; they only go right-aligned when there is room,
         // otherwise they flow after the timecode instead of overlapping it
-        let extras_w = 300.0;
+        let extras_w = 410.0;
         let draw_extras = |app: &mut App, ui: &mut egui::Ui| {
             ui.label(RichText::new("Quality").color(theme::text_dim()));
             egui::ComboBox::from_id_salt("pq").selected_text(app.preview_quality.label()).width(60.0).show_ui(ui, |ui| {
@@ -419,7 +555,21 @@ fn transport(app: &mut App, ui: &mut egui::Ui) {
                     ui.selectable_value(&mut app.preview_quality, q, q.label());
                 }
             });
+            let busy = app.proxies.busy();
+            let label = match &busy {
+                Some((n, f, _)) if app.config.proxy.enabled => format!("Proxy {:.0}%{}", f * 100.0, if *n > 1 { format!(" +{}", n - 1) } else { String::new() }),
+                _ => "Proxy".to_string(),
+            };
+            let tip = "Edit with lighter proxy copies of big videos for smooth playback.\nExports always use the original files. Settings: Preferences ▸ Performance.";
+            if ui.toggle_value(&mut app.config.proxy.enabled, label).on_hover_text(tip).changed() {
+                app.config.save();
+                app.notify(if app.config.proxy.enabled { "Proxies on: playback uses proxy copies (export uses originals)" } else { "Proxies off: playback uses the original files" });
+            }
             ui.toggle_value(&mut app.safe_areas, "⊞").on_hover_text("Safe area guides");
+            let mut fps = app.config.ui.show_fps;
+            if ui.toggle_value(&mut fps, "FPS").on_hover_text(format!("Show / hide the playback FPS meter above the picture ({})", app.keymap.hint(super::keymap::Action::ToggleFpsMeter))).changed() {
+                app.toggle_fps_meter();
+            }
             if ui.button("📷").on_hover_text("Save snapshot of the current frame").clicked() {
                 app.snapshot();
             }
@@ -433,4 +583,36 @@ fn transport(app: &mut App, ui: &mut egui::Ui) {
         }
         draw_extras(app, ui);
     });
+}
+
+/// Height of the FPS meter's strip above the frame.
+const FPS_STRIP_H: f32 = 18.0;
+
+/// The playback FPS meter, one line in its strip above the frame: live
+/// numbers while playing, else the last playback's result.
+fn fps_strip(painter: &egui::Painter, strip: Rect, live: Option<&crate::fps::Live>, last: Option<&str>, gpu: bool) {
+    let font = egui::FontId::monospace(12.0);
+    let dim = theme::text_dim();
+    let mut x = strip.min.x + 6.0;
+    let y = strip.center().y;
+    let mut put = |text: &str, c: Color32| {
+        let r = painter.text(pos2(x, y), egui::Align2::LEFT_CENTER, text, font.clone(), c);
+        x = r.max.x + 14.0;
+    };
+    match live {
+        Some(l) => {
+            let col = if l.fps >= l.target * 0.97 { Color32::from_rgb(110, 230, 120) } else if l.fps >= l.target * 0.75 { Color32::from_rgb(240, 200, 80) } else { Color32::from_rgb(240, 90, 80) };
+            put(&format!("{:.1} / {:.2} fps", l.fps, l.target), col);
+            put(&format!("1 % low {:.1}", l.low), Color32::from_gray(220));
+            put(&format!("render {:.1} ms {}", l.render_ms, if gpu { "GPU" } else { "CPU" }), Color32::from_gray(220));
+            put(&format!("dropped {}", l.dropped), Color32::from_gray(200));
+            let cache = (1.0 - l.gpu_share - l.cpu_share).max(0.0);
+            let share = if cache > 0.005 { format!("GPU {:.0} %  CPU {:.0} %  cache {:.0} %", l.gpu_share * 100.0, l.cpu_share * 100.0, cache * 100.0) } else { format!("GPU {:.0} %  CPU {:.0} %", l.gpu_share * 100.0, l.cpu_share * 100.0) };
+            put(&share, Color32::from_gray(200));
+        }
+        None => match last {
+            Some(sum) => put(&format!("Last playback: {}", sum.split(", 1 %").next().unwrap_or(sum)), dim),
+            None => put("Playback FPS: press play to measure", dim),
+        },
+    }
 }
