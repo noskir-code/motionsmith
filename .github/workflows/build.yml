@@ -73,10 +73,10 @@ jobs:
           name: motionsmith-windows-x64
           path: target/release/Motionsmith-win64.zip
 
-  # Apple silicon only (macos-14 runners are arm64): Homebrew stopped
+  # Apple silicon only (macos-15 runners are arm64): Homebrew stopped
   # publishing prebuilt Intel macOS packages in August 2026.
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
