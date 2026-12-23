@@ -33,7 +33,7 @@ tract-onnx = "0.23.12"
 # multithreaded convolutions (background removal)
 tract-linalg = { version = "0.23.12", features = ["multithread-mm"] }
 rustfft = "6.4.1"
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 
 # speech to text on the graphics card (whisper.cpp's Vulkan backend: needs
 # glslc and the Vulkan headers to build; `--no-default-features` builds without)
