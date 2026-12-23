@@ -60,10 +60,12 @@ jobs:
           "FFMPEG_DIR=$dir" | Out-File -Append $env:GITHUB_ENV
           "$dir\bin" | Out-File -Append $env:GITHUB_PATH
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -Append $env:GITHUB_ENV
-      # speech to text on the GPU: whisper.cpp's Vulkan backend needs glslc and vulkan-1.lib
+      # speech to text on the GPU: whisper.cpp's Vulkan backend needs glslc and vulkan-1.lib.
+      # Pinned: newer SDKs' glslc rejects the shaders of the ggml bundled with
+      # whisper-rs-sys 0.15 ("RoundingModeRTE ... specified multiple times").
       - uses: jakoch/install-vulkan-sdk-action@v1
         with:
-          vulkan_version: latest
+          vulkan_version: 1.4.328.1
           install_runtime: true
           cache: true
           stripdown: true

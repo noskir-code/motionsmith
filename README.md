@@ -10,7 +10,7 @@ properties on the right and a multi-track timeline below.
 
 Motionsmith runs on **Linux, Windows and macOS (Apple silicon)**. You need:
 - Rust 1.95+ and a C/C++ toolchain with **CMake** (whisper.cpp, used for speech to text, is built from source);
-- for speech to text on the graphics card (the default on Linux and Windows): the **Vulkan headers and loader** and the **`glslc`** shader compiler (Fedora: `dnf install glslc vulkan-headers vulkan-loader-devel`; Debian/Ubuntu: `apt install glslc libvulkan-dev`; Windows: the LunarG Vulkan SDK, which sets `VULKAN_SDK`). Build with `--no-default-features` to leave it out; macOS uses Metal instead, so build there with `--no-default-features`;
+- for speech to text on the graphics card (the default on Linux and Windows): the **Vulkan headers and loader** and the **`glslc`** shader compiler (Fedora: `dnf install glslc vulkan-headers vulkan-loader-devel`; Debian/Ubuntu: `apt install glslc libvulkan-dev`; Windows: the LunarG Vulkan SDK, which sets `VULKAN_SDK`; use **1.4.328.1**, as newer SDKs' `glslc` rejects some of the bundled whisper.cpp shaders with *RoundingModeRTE … specified multiple times*). Build with `--no-default-features` to leave it out; macOS uses Metal instead, so build there with `--no-default-features`;
 - **FFmpeg 6.0 – 9.0** development files (`libavcodec`, `libavformat`, `libavutil`, `libswresample`), plus libclang for the bindings;
 - the `ffmpeg` program for exporting. Motionsmith looks for it in `MOTIONSMITH_FFMPEG`, next to its own executable (or in the macOS app's Resources), in the Homebrew / MacPorts folders on macOS, and finally on the `PATH`.
 
