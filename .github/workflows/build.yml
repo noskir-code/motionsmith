@@ -93,6 +93,9 @@ jobs:
       # Metal instead of Vulkan for speech to text
       - run: cargo build --release --no-default-features
       - run: cargo test --release --no-default-features
+        env:
+          # print where the GPU and CPU pictures differ, if they do
+          MS_DUMP: "1"
       - name: Package
         run: packaging/macos/make-app.sh --dmg
       - uses: actions/upload-artifact@v4

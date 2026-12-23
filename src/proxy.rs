@@ -460,10 +460,30 @@ mod tests {
             build(&src, &dst, w, h, m.duration, gpu, &|_| {}, &AtomicBool::new(false)).unwrap();
             let full = LAST_FULL_GPU.with(|c| c.get());
             eprintln!("gpu {gpu:?}: decoded, scaled and encoded on the GPU: {full}");
+            // required only where the GPU really runs it: virtual machines
+            // (CI) can list the filters without the video hardware behind them
             if let Some(b) = gpu
-                && crate::hwaccel::proxy_pipe(b, w, h).is_some()
+                && let Some(pipe) = crate::hwaccel::proxy_pipe(b, w, h)
             {
-                assert!(full, "the full-GPU proxy pipeline failed");
+                let enc = crate::hwaccel::args(b, crate::hwaccel::Codec::H264, 28).unwrap();
+                let works = crate::platform::ffmpeg()
+                    .args(["-hide_banner", "-nostdin", "-loglevel", "error"])
+                    .args(&pipe.input)
+                    .arg("-i")
+                    .arg(&src)
+                    .args(["-vf", &pipe.filter])
+                    .args(&enc.codec)
+                    .args(["-frames:v", "3", "-f", "null", "-"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if works {
+                    assert!(full, "the full-GPU proxy pipeline failed");
+                } else {
+                    eprintln!("{b:?}: the GPU can't run the pipeline here (virtual machine?): checked the fallback only");
+                }
             }
             let mut a = crate::media::VideoDecoder::open(&src, false).unwrap();
             let mut b = crate::media::VideoDecoder::open(&dst, false).unwrap();
