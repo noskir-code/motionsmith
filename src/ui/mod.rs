@@ -13,6 +13,7 @@ mod paths;
 pub mod dock;
 mod inspector;
 pub mod keymap;
+mod kbselect;
 mod launcher;
 mod lib_preview;
 mod effects_creator;
@@ -320,6 +321,8 @@ pub struct App {
     pub selection: Vec<Id>,
     pub sel_transition: Option<(Id, bool)>,
     pub sel_marker: Option<Id>,
+    /// Where keyboard selection moves from (see kbselect.rs).
+    pub kb_focus: Option<Id>,
     pub room: Room,
     pub mode: Mode,
     pub tl: timeline::TimelineState,
@@ -471,6 +474,7 @@ impl App {
             prefs: prefs::PrefsState::default(),
             launcher: launcher::LauncherState::default(),
             selected_tracks: Vec::new(),
+            kb_focus: None,
             auto_sel_key: (i64::MIN, Vec::new()),
             ui_applied: Some(config.ui.clone()),
             pending_clip_text: None,
@@ -1745,6 +1749,16 @@ impl App {
             }
             TrackUp => self.move_track_selection(true),
             TrackDown => self.move_track_selection(false),
+            SelectNextClip => self.select_step(true, false),
+            SelectPrevClip => self.select_step(false, false),
+            ExtendNextClip => self.select_step(true, true),
+            ExtendPrevClip => self.select_step(false, true),
+            SelectClipAbove => self.select_across(true),
+            SelectClipBelow => self.select_across(false),
+            SelectForward => self.select_from_playhead(true),
+            SelectBackward => self.select_from_playhead(false),
+            SelectTrackClips => self.select_track_clips(),
+            InvertSelection => self.invert_selection(),
             AddTitle => {
                 let t = self.playhead;
                 let track = self.selected_tracks.iter().copied().find(|id| self.project.track(*id).map(|t| t.kind == TrackKind::Video).unwrap_or(false));
@@ -2167,6 +2181,16 @@ impl App {
             for a in [Action::SelectAll, Action::SelectAtPlayhead, Action::Deselect, Action::TrackUp, Action::TrackDown] {
                 self.menu_item(ui, a, true);
             }
+            ui.menu_button("Select with the keyboard", |ui| {
+                use Action::*;
+                for a in [SelectNextClip, SelectPrevClip, ExtendNextClip, ExtendPrevClip, SelectClipAbove, SelectClipBelow] {
+                    self.menu_item(ui, a, true);
+                }
+                ui.separator();
+                for a in [SelectForward, SelectBackward, SelectTrackClips, InvertSelection] {
+                    self.menu_item(ui, a, true);
+                }
+            });
             ui.separator();
             self.menu_item(ui, Action::Preferences, true);
         });
@@ -2595,6 +2619,18 @@ impl eframe::App for App {
             if let Some(text) = xy.strip_prefix("type:") {
                 if f.trim().parse::<u32>().ok() == Some(*n) {
                     raw.events.push(egui::Event::Text(text.to_string()));
+                }
+                continue;
+            }
+            // key press: "key:Alt+ArrowRight@frame" (the keymap's key names)
+            if let Some(name) = xy.strip_prefix("key:") {
+                if f.trim().parse::<u32>().ok() == Some(*n)
+                    && let Some(b) = keymap::Binding::parse(name)
+                {
+                    let modifiers = egui::Modifiers { alt: b.alt, ctrl: b.ctrl, shift: b.shift, command: b.ctrl, mac_cmd: false };
+                    for pressed in [true, false] {
+                        raw.events.push(egui::Event::Key { key: b.key, physical_key: None, pressed, repeat: false, modifiers });
+                    }
                 }
                 continue;
             }

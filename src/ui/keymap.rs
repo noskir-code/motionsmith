@@ -36,6 +36,16 @@ pub enum Action {
     DeleteAtPlayhead,
     TrackUp,
     TrackDown,
+    SelectNextClip,
+    SelectPrevClip,
+    ExtendNextClip,
+    ExtendPrevClip,
+    SelectClipAbove,
+    SelectClipBelow,
+    SelectForward,
+    SelectBackward,
+    SelectTrackClips,
+    InvertSelection,
     AddTitle,
     SpeedDialog,
     ToggleClipEnabled,
@@ -98,12 +108,13 @@ impl Category {
 }
 
 impl Action {
-    pub const ALL: [Action; 60] = {
+    pub const ALL: [Action; 70] = {
         use Action::*;
         [
             PlayPause, Stop, PlayFaster, BackOneSecondStop, ToggleLoop, PrevFrame, NextFrame, BackSecond, ForwardSecond, PrevEdit, NextEdit,
             GoStart, GoEnd, Undo, Redo, Cut, Copy, Paste, Duplicate, Delete, RippleDelete, Split, SelectAll, Deselect, SelectAtPlayhead,
-            DeleteAtPlayhead, TrackUp, TrackDown, AddTitle, SpeedDialog, ToggleClipEnabled, AddMarker, SetIn, SetOut, ClearInOut,
+            DeleteAtPlayhead, TrackUp, TrackDown, SelectNextClip, SelectPrevClip, ExtendNextClip, ExtendPrevClip, SelectClipAbove, SelectClipBelow, SelectForward, SelectBackward, SelectTrackClips, InvertSelection,
+            AddTitle, SpeedDialog, ToggleClipEnabled, AddMarker, SetIn, SetOut, ClearInOut,
             ToggleSnap, ToggleRipple, ZoomIn, ZoomOut, ZoomFit, AddVideoTrack, AddAudioTrack, RecordAudio, CacheTimeline, NewProject, OpenProject, Save, SaveAs,
             Import, Produce, Snapshot, Preferences, ProjectSettings, Launcher, ToggleLibrary, ToggleInspector, ToggleSafeAreas,
             ToggleFpsMeter, Fullscreen, CommandPalette,
@@ -145,6 +156,16 @@ impl Action {
             DeleteAtPlayhead => "Delete clip at playhead (selected track)",
             TrackUp => "Select track above",
             TrackDown => "Select track below",
+            SelectNextClip => "Select next clip on the track",
+            SelectPrevClip => "Select previous clip on the track",
+            ExtendNextClip => "Extend selection to the next clip",
+            ExtendPrevClip => "Extend selection to the previous clip",
+            SelectClipAbove => "Select clip on the track above",
+            SelectClipBelow => "Select clip on the track below",
+            SelectForward => "Select all from playhead forward",
+            SelectBackward => "Select all from playhead backward",
+            SelectTrackClips => "Select all clips on the track",
+            InvertSelection => "Invert selection",
             AddTitle => "Add title at playhead",
             SpeedDialog => "Speed / duration…",
             ToggleClipEnabled => "Enable / disable clip",
@@ -186,7 +207,9 @@ impl Action {
             PlayPause | Stop | PlayFaster | BackOneSecondStop | ToggleLoop => Category::Playback,
             PrevFrame | NextFrame | BackSecond | ForwardSecond | PrevEdit | NextEdit | GoStart | GoEnd => Category::Navigation,
             Undo | Redo | Cut | Copy | Paste | Duplicate | Delete | RippleDelete | Split | SelectAll | Deselect | SelectAtPlayhead
-            | DeleteAtPlayhead | TrackUp | TrackDown | AddTitle | SpeedDialog | ToggleClipEnabled => Category::Editing,
+            | DeleteAtPlayhead | TrackUp | TrackDown | SelectNextClip | SelectPrevClip | ExtendNextClip | ExtendPrevClip
+            | SelectClipAbove | SelectClipBelow | SelectForward | SelectBackward | SelectTrackClips | InvertSelection | AddTitle
+            | SpeedDialog | ToggleClipEnabled => Category::Editing,
             AddMarker | SetIn | SetOut | ClearInOut | ToggleSnap | ToggleRipple | ZoomIn | ZoomOut | ZoomFit | AddVideoTrack
             | AddAudioTrack | RecordAudio | CacheTimeline => Category::Timeline,
             NewProject | OpenProject | Save | SaveAs | Import | Produce | Snapshot | Preferences | ProjectSettings | Launcher => {
@@ -246,6 +269,16 @@ impl Action {
             DeleteAtPlayhead => &["Ctrl+Delete"],
             TrackUp => &["Shift+ArrowUp"],
             TrackDown => &["Shift+ArrowDown"],
+            SelectNextClip => &["Alt+ArrowRight"],
+            SelectPrevClip => &["Alt+ArrowLeft"],
+            ExtendNextClip => &["Alt+Shift+ArrowRight"],
+            ExtendPrevClip => &["Alt+Shift+ArrowLeft"],
+            SelectClipAbove => &["Alt+ArrowUp"],
+            SelectClipBelow => &["Alt+ArrowDown"],
+            SelectForward => &["Ctrl+Shift+ArrowRight"],
+            SelectBackward => &["Ctrl+Shift+ArrowLeft"],
+            SelectTrackClips => &["Ctrl+Shift+A"],
+            InvertSelection => &["Ctrl+Shift+I"],
             AddTitle => &["T"],
             SpeedDialog => &["Ctrl+R"],
             ToggleClipEnabled => &["Shift+E"],

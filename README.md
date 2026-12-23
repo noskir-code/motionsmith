@@ -436,6 +436,11 @@ These are the defaults; you can change all of them in Preferences ▸ Shortcuts.
 | ↑ / ↓ | Previous / next edit point |
 | S or Ctrl+K | Split at playhead |
 | Del or X / Shift+Del or Shift+X | Delete / ripple delete |
+| Alt+← / Alt+→ | Select the previous / next clip on the track |
+| Alt+Shift+← / Alt+Shift+→ | Extend the selection to the previous / next clip (back again to shrink it) |
+| Alt+↑ / Alt+↓ | Select the clip on the track above / below, at the same moment |
+| Ctrl+Shift+→ / Ctrl+Shift+← | Select everything from the playhead forward / backward (selected tracks, else all) |
+| Ctrl+Shift+A / Ctrl+Shift+I | Select all clips on the selected track / invert the selection |
 | Ctrl+C / X / V / D | Copy / cut / paste at playhead / duplicate |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
 | M | Add marker |

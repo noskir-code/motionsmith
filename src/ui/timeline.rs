@@ -27,6 +27,8 @@ pub struct TimelineState {
     snap_line: Option<f64>,
     renaming: Option<(Id, String)>,
     pub follow: bool,
+    /// Scroll so this (start, end, track) shows: set by keyboard selection.
+    pub reveal: Option<(f64, f64, Id)>,
     /// PowerDirector-style "what should happen?" menu after a drop onto clips.
     pub pending_drop: Option<PendingDrop>,
 }
@@ -76,6 +78,7 @@ impl Default for TimelineState {
             snap_line: None,
             renaming: None,
             follow: true,
+            reveal: None,
             pending_drop: None,
         }
     }
@@ -155,7 +158,7 @@ fn clip_color(app: &App, c: &Clip) -> Color32 {
     }
 }
 
-fn display_rows(p: &Project) -> Vec<Track> {
+pub(super) fn display_rows(p: &Project) -> Vec<Track> {
     let mut v: Vec<Track> = p.video_tracks().cloned().collect();
     v.reverse();
     v.extend(p.audio_tracks().cloned());
@@ -243,6 +246,30 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let x = app.playhead as f32 * app.tl.zoom - app.tl.scroll;
         if x > lanes.width() * 0.92 || x < 0.0 {
             app.tl.scroll = (app.playhead as f32 * app.tl.zoom - lanes.width() * 0.1).max(0.0);
+        }
+    }
+
+    // bring a clip selected from the keyboard into view
+    if let Some((t0, t1, track)) = app.tl.reveal.take() {
+        let (w, margin) = (lanes.width(), 40.0f32);
+        let (x0, x1) = (t0 as f32 * app.tl.zoom, t1 as f32 * app.tl.zoom);
+        // off to the left, or longer than the view: show its start
+        if x0 < app.tl.scroll || x1 - x0 > w - 2.0 * margin {
+            app.tl.scroll = (x0 - margin).max(0.0);
+        } else if x1 > app.tl.scroll + w {
+            app.tl.scroll = (x1 - w + margin).max(0.0);
+        }
+        let mut y = 0.0;
+        for t in &rows {
+            if t.id == track {
+                if y < app.tl.vscroll {
+                    app.tl.vscroll = y;
+                } else if y + t.height > app.tl.vscroll + lanes.height() {
+                    app.tl.vscroll = (y + t.height - lanes.height()).clamp(0.0, (total_h - lanes.height()).max(0.0));
+                }
+                break;
+            }
+            y += t.height + 2.0;
         }
     }
 
