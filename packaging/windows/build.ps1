@@ -9,7 +9,12 @@
 # "full_build-shared" ones from https://www.gyan.dev/ffmpeg/builds/.
 #
 # Result: target\release\Motionsmith\ with motionsmith.exe, the FFmpeg DLLs
-# and ffmpeg.exe (used for exporting), plus target\release\Motionsmith-win64.zip.
+# and ffmpeg.exe (used for exporting), plus target\release\Motionsmith-win64.zip
+# (under CARGO_TARGET_DIR instead of target\ when that is set).
+#
+# If the build fails in whisper-rs-sys with "FTK1011 ... cannot find the path
+# specified", the build folder's path is too long for Windows (260 characters):
+# build in a short folder, e.g.  $env:CARGO_TARGET_DIR = "C:\t"
 param(
     [Parameter(Mandatory = $true)][string]$FFmpegDir
 )
@@ -23,15 +28,16 @@ if (-not $env:LIBCLANG_PATH -and (Test-Path "C:\Program Files\LLVM\bin")) {
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
-$out = "target\release\Motionsmith"
+$rel = Join-Path $(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }) "release"
+$out = Join-Path $rel "Motionsmith"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory $out | Out-Null
-Copy-Item target\release\motionsmith.exe $out
+Copy-Item (Join-Path $rel "motionsmith.exe") $out
 Copy-Item (Join-Path $env:FFMPEG_DIR "bin\*.dll") $out
 Copy-Item (Join-Path $env:FFMPEG_DIR "bin\ffmpeg.exe") $out
 foreach ($f in "README.md", "about.ini") { if (Test-Path $f) { Copy-Item $f $out } }
 
-$zip = "target\release\Motionsmith-win64.zip"
+$zip = Join-Path $rel "Motionsmith-win64.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive -Path "$out\*" -DestinationPath $zip
 Write-Host "Built $out and $zip"

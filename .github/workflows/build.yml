@@ -43,6 +43,10 @@ jobs:
 
   windows:
     runs-on: windows-2022
+    env:
+      # short build folder: whisper.cpp's Vulkan shader build nests deep enough
+      # to pass Windows' 260-character path limit under D:\a\motionsmith\...
+      CARGO_TARGET_DIR: C:\t
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -64,6 +68,8 @@ jobs:
           cache: true
           stripdown: true
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> C:\\t"
       - run: cargo build --release
       - run: cargo test --release
       - name: Package
@@ -72,7 +78,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: motionsmith-windows-x64
-          path: target/release/Motionsmith-win64.zip
+          path: C:\t\release\Motionsmith-win64.zip
 
   # Apple silicon only (macos-15 runners are arm64): Homebrew stopped
   # publishing prebuilt Intel macOS packages in August 2026.

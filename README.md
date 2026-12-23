@@ -29,7 +29,7 @@ Debian/Ubuntu: `apt install libavcodec-dev libavformat-dev libavutil-dev libswre
 powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1 -FFmpegDir C:\path\to\ffmpeg
 ```
 
-This builds `target\release\Motionsmith\` (the .exe with its icon, the FFmpeg DLLs and `ffmpeg.exe`) and a portable zip. Release builds have no console window; command-line use (`motionsmith render …`) still prints to the terminal it was started from.
+This builds `target\release\Motionsmith\` (the .exe with its icon, the FFmpeg DLLs and `ffmpeg.exe`) and a portable zip. Release builds have no console window; command-line use (`motionsmith render …`) still prints to the terminal it was started from. If the build stops in `whisper-rs-sys` with *FTK1011 … cannot find the path specified*, the project folder's path is too long for Windows: set a short build folder first (`$env:CARGO_TARGET_DIR = "C:\t"`); the packages then land in `C:\t\release\`.
 
 **macOS** (Apple silicon only): `brew install ffmpeg pkg-config cmake` (and optionally `dylibbundler`), then
 
