@@ -496,25 +496,7 @@ impl Default for TransitionCreator {
 }
 
 fn sample_pair(w: usize, h: usize) -> (Img, Img) {
-    let mut a = Img::new(w, h);
-    let mut b = Img::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let u = x as f32 / w as f32;
-            let v = y as f32 / h as f32;
-            let sun = (((u - 0.3).powi(2) + (v - 0.4).powi(2) * 0.35).sqrt() < 0.1) as i32 as f32;
-            let hill = (v > 0.7 + 0.08 * (u * 9.0).sin()) as i32 as f32;
-            a.px[y * w + x] = [
-                (0.15 + 0.35 * v + sun * 0.8 - hill * 0.1).min(1.0),
-                (0.35 + 0.25 * (1.0 - v) + sun * 0.5 + hill * 0.25).min(1.0),
-                (0.75 - hill * 0.5).min(1.0),
-                1.0,
-            ];
-            let ring = ((((u - 0.65) * 1.78).powi(2) + (v - 0.5).powi(2)).sqrt() * 14.0) as i32 % 2;
-            b.px[y * w + x] = [0.95, 0.45 + 0.3 * u + ring as f32 * 0.15, 0.25 + 0.35 * v, 1.0];
-        }
-    }
-    (a, b)
+    (crate::assets::transition_a().resized(w, h), crate::assets::transition_b().resized(w, h))
 }
 
 pub fn transition_creator(app: &mut App, ctx: &egui::Context) {

@@ -106,7 +106,7 @@ pub fn effects_creator(app: &mut App, ctx: &egui::Context) {
     }
     let mut open = true;
     let (mut save, mut apply, mut load_sel, mut update_target) = (false, false, false, false);
-    let frame_now = app.last_frame.clone();
+    let frame_now = app.current_frame();
     egui::Window::new("✏ Effects Creator").open(&mut open).default_size([1180.0, 700.0]).resizable(true).show(ctx, |ui| {
         let fc = &mut app.fxcreator;
         let now = Instant::now();
@@ -158,7 +158,7 @@ pub fn effects_creator(app: &mut App, ctx: &egui::Context) {
                 ui.set_width(576.0);
                 let base = match (&frame_now, fc.on_frame) {
                     (Some(f), true) => f.resized(w, h),
-                    _ => fc.sample.get_or_insert_with(|| super::windows::sample_img().resized(w, h)).clone(),
+                    _ => fc.sample.get_or_insert_with(|| crate::assets::transition_a().resized(w, h)).clone(),
                 };
                 let mut im = base.clone();
                 let cx = FxCtx { local_t: fc.t, time: fc.t, scale: w as f32 / 1920.0 };

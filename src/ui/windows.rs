@@ -468,7 +468,7 @@ pub fn lut_creator(app: &mut App, ctx: &egui::Context) {
     }
     let mut open = true;
     let mut apply_to_clip: Option<std::path::PathBuf> = None;
-    let frame_now = app.last_frame.clone();
+    let frame_now = app.current_frame();
     egui::Window::new("🌈 LUT Creator").open(&mut open).default_size([1040.0, 640.0]).resizable(true).show(ctx, |ui| {
         let lc = &mut app.lut;
         if lc.source.is_none() {
@@ -708,7 +708,7 @@ pub fn particle_creator(app: &mut App, ctx: &egui::Context) {
     let mut add = false;
     let mut update_sel = false;
     let mut load_sel = false;
-    let frame_now = app.last_frame.clone();
+    let frame_now = app.current_frame();
     egui::Window::new("💫 Particle Creator").open(&mut open).default_size([1060.0, 640.0]).resizable(true).show(ctx, |ui| {
         let pc = &mut app.pcreator;
         // advance time
@@ -728,7 +728,7 @@ pub fn particle_creator(app: &mut App, ctx: &egui::Context) {
                 let w = 560usize;
                 let h = 315usize;
                 let mut bg = match pc.bg {
-                    1 => frame_now.as_ref().map(|f| f.resized(w, h)).unwrap_or_else(|| Img::filled(w, h, [0.0, 0.0, 0.0, 1.0])),
+                    1 => frame_now.as_ref().map(|f| f.resized(w, h)).unwrap_or_else(|| crate::assets::transition_a().resized(w, h)),
                     2 => {
                         let mut c = Img::new(w, h);
                         for y in 0..h {
@@ -865,31 +865,7 @@ pub fn window_menu(app: &mut App, ui: &mut egui::Ui) {
     ui.label(RichText::new("Tip: drag a tab to any edge to dock it there, or out of the window to give it its own window.").small().color(theme::text_dim()));
 }
 
+/// Picture the LUT and effect creators work on before a frame is grabbed.
 pub(super) fn sample_img() -> Img {
-    let (w, h) = (640usize, 360usize);
-    let mut im = Img::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let u = x as f32 / w as f32;
-            let v = y as f32 / h as f32;
-            // sky, sun, hills and a skin-tone strip for judging colour
-            let sun = ((u - 0.7).powi(2) * 3.2 + (v - 0.3).powi(2)).sqrt() < 0.12;
-            let hill = v > 0.62 + 0.06 * (u * 8.0).sin();
-            let mut c = [0.25 + 0.4 * v, 0.45 + 0.3 * (1.0 - v), 0.85 - 0.2 * v];
-            if sun {
-                c = [1.0, 0.85, 0.55];
-            }
-            if hill {
-                c = [0.2 + 0.1 * u, 0.45 - 0.1 * v, 0.15];
-            }
-            if v > 0.9 {
-                c = [u, u, u];
-            }
-            if (0.82..0.9).contains(&v) {
-                c = [0.85 * (0.4 + u * 0.6), 0.62 * (0.4 + u * 0.6), 0.5 * (0.4 + u * 0.6)];
-            }
-            im.px[y * w + x] = [c[0], c[1], c[2], 1.0];
-        }
-    }
-    im
+    crate::assets::transition_a().resized(640, 360)
 }

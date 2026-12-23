@@ -1,4 +1,4 @@
-//! Brand assets (SVG files from `assets/`, embedded at build time) and SVG
+//! Brand assets (files from `assets/`, embedded at build time) and SVG
 //! rasterisation, also used to import `.svg` files as media.
 
 use std::path::Path;
@@ -13,6 +13,35 @@ pub const FILE_ICON_SMALL: &[u8] = include_bytes!("../assets/motionsmith-file-ic
 pub const FILE_ICON_ICO: &[u8] = include_bytes!("../assets/motionsmith-file-icon.ico");
 pub const LOGO_ON_DARK: &[u8] = include_bytes!("../assets/motionsmith-timeline-logo-on-dark.svg");
 pub const WATERMARK_DARK_UI: &[u8] = include_bytes!("../assets/motionsmith-watermark-dark-ui.svg");
+
+/// Sample shots used wherever a preview needs a picture to work on
+/// (transition, effect and look thumbnails, the Monitor preview, the
+/// creators): "A" is the outgoing / main shot, "B" the incoming one.
+const TRANSITION_A_PNG: &[u8] = include_bytes!("../assets/MSTransition_A.png");
+const TRANSITION_B_PNG: &[u8] = include_bytes!("../assets/MSTransition_B.png");
+
+fn decode_png(data: &[u8]) -> crate::img::Img {
+    let pix = resvg::tiny_skia::Pixmap::decode_png(data).expect("embedded sample PNG");
+    let (w, h) = (pix.width() as usize, pix.height() as usize);
+    let mut im = crate::img::Img::new(w, h);
+    // tiny-skia pixels are premultiplied, which is what Img keeps too
+    for (o, p) in im.px.iter_mut().zip(pix.pixels()) {
+        *o = [p.red(), p.green(), p.blue(), p.alpha()].map(|c| c as f32 / 255.0);
+    }
+    im
+}
+
+/// The "A" sample shot at full size (decoded once).
+pub fn transition_a() -> &'static crate::img::Img {
+    static A: OnceLock<crate::img::Img> = OnceLock::new();
+    A.get_or_init(|| decode_png(TRANSITION_A_PNG))
+}
+
+/// The "B" sample shot at full size (decoded once).
+pub fn transition_b() -> &'static crate::img::Img {
+    static B: OnceLock<crate::img::Img> = OnceLock::new();
+    B.get_or_init(|| decode_png(TRANSITION_B_PNG))
+}
 
 /// Font resolver backed by the system fonts; loaded lazily the first time an
 /// SVG actually contains text.
@@ -150,5 +179,19 @@ mod svg_text_tests {
         if !px.chunks(4).any(|p| p[3] > 0) {
             eprintln!("no system fonts available; text not drawn");
         }
+    }
+}
+
+#[cfg(test)]
+mod sample_tests {
+    #[test]
+    fn transition_samples_decode() {
+        for im in [super::transition_a(), super::transition_b()] {
+            assert_eq!((im.w, im.h), (1920, 1080));
+            assert!(im.px.iter().all(|p| p[3] == 1.0));
+        }
+        // A is warm, B is cool
+        let (a, b) = (super::transition_a().get(100, 540), super::transition_b().get(100, 540));
+        assert!(a[0] > a[2] && b[2] > b[0]);
     }
 }

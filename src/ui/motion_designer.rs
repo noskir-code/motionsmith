@@ -297,7 +297,7 @@ pub fn motion_editor(ui: &mut egui::Ui, mg: &mut MotionGraphic, local: f64, sel:
 /// Render a motion graphic onto a preview background (0 dark, 1 frame, 2 checker).
 pub fn preview_img(mg: &MotionGraphic, t: f32, w: usize, h: usize, bg: usize, frame: Option<&Img>) -> Img {
     let mut out = match bg {
-        1 => frame.map(|f| f.resized(w, h)).unwrap_or_else(|| Img::filled(w, h, [0.0, 0.0, 0.0, 1.0])),
+        1 => frame.map(|f| f.resized(w, h)).unwrap_or_else(|| crate::assets::transition_a().resized(w, h)),
         2 => {
             let mut c = Img::new(w, h);
             for y in 0..h {
@@ -344,7 +344,7 @@ pub fn motion_designer(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     let (mut add, mut update_sel, mut load_sel) = (false, false, false);
     let (mut send_tc, mut send_stinger, mut send_graph) = (false, false, false);
-    let frame_now = app.last_frame.clone();
+    let frame_now = app.current_frame();
     egui::Window::new("🎬 Motion Designer").open(&mut open).default_size([1120.0, 780.0]).resizable(true).show(ctx, |ui| {
         let md = &mut app.mdesigner;
         let now = Instant::now();

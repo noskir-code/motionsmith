@@ -214,15 +214,6 @@ impl FrameCache {
     }
 }
 
-fn hue_shifted(img: &Img) -> Img {
-    let mut b = img.clone();
-    b.map_straight(|c, x, y| {
-        let w = 0.5 + 0.5 * ((x as f32 * 0.02 + y as f32 * 0.013).sin());
-        *c = [c[2] * 0.9, c[0] * 0.8 + 0.1 * w, c[1] * 0.9 + 0.1];
-    });
-    b
-}
-
 fn source_project(app: &App, name: &str, src: ClipSource, dur: f64, effects: Vec<Effect>) -> Project {
     let mut p = Project { settings: app.project.settings.clone(), ..Default::default() };
     p.settings.background = [0.0; 4];
@@ -240,11 +231,15 @@ pub fn start(app: &mut App, payload: Payload) {
     let mut rx: Option<LoadRx> = None;
     let mut wave: Option<Arc<Vec<[f32; 2]>>> = None;
     let app_ctx = app.egui_ctx.clone();
-    let base: Arc<Img> = match &app.last_frame {
-        Some(f) if !app.project.clips.is_empty() => f.clone(),
-        _ => Arc::new(super::windows::sample_img()),
+    // transitions always run from the A sample to the B sample so it's clear
+    // which shot is which; effects and overlays use the current frame when
+    // there is one
+    let sample_a = || Arc::new(crate::assets::transition_a().resized(960, 540));
+    let base: Arc<Img> = match app.current_frame() {
+        Some(f) if !matches!(payload, Payload::Transition(..) | Payload::CustomTransition(..)) => f,
+        _ => sample_a(),
     };
-    let second = Arc::new(hue_shifted(&super::windows::sample_img()));
+    let second = Arc::new(crate::assets::transition_b().resized(960, 540));
     let (name, kind, dur) = match &payload {
         Payload::Effect(k) => (k.label().to_string(), Kind::Fx(vec![Effect::new(*k)]), 4.0),
         Payload::EffectPreset(i) => {

@@ -455,22 +455,10 @@ fn img_texture(ctx: &egui::Context, name: String, img: &Img) -> TextureHandle {
     ctx.load_texture(name, ci, egui::TextureOptions::LINEAR)
 }
 
+/// Thumbnail-sized A / B sample shots for transition and effect tiles.
 fn sample_images() -> (Img, Img) {
     let (w, h) = (112usize, 63usize);
-    let mut a = Img::new(w, h);
-    let mut b = Img::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let u = x as f32 / w as f32;
-            let v = y as f32 / h as f32;
-            let d = ((u - 0.35).powi(2) + (v - 0.45).powi(2) * 0.4).sqrt();
-            let sun = if d < 0.12 { 1.0 } else { 0.0 };
-            a.px[y * w + x] = [0.1 + 0.3 * v + sun * 0.8, 0.35 + 0.3 * (1.0 - v) + sun * 0.6, 0.65 + sun * 0.1, 1.0].map(|c: f32| c.min(1.0));
-            let stripe = if ((x + y) / 8) % 2 == 0 { 0.15 } else { 0.0 };
-            b.px[y * w + x] = [0.95 - stripe, 0.5 + 0.3 * u - stripe, 0.3 + 0.4 * v, 1.0];
-        }
-    }
-    (a, b)
+    (crate::assets::transition_a().resized(w, h), crate::assets::transition_b().resized(w, h))
 }
 
 thread_local! {

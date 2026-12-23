@@ -382,6 +382,13 @@ pub struct App {
 }
 
 impl App {
+    /// The frame shown in the Monitor, for tools that preview on it; None
+    /// while the timeline is empty (that frame is just black), so they fall
+    /// back to the sample picture.
+    pub(crate) fn current_frame(&self) -> Option<Arc<Img>> {
+        if self.project.clips.is_empty() { None } else { self.last_frame.clone() }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> Self {
         let config = AppConfig::load();
         theme::apply(&cc.egui_ctx, &config.ui);
