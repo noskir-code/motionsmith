@@ -1,11 +1,12 @@
 # Builds and tests Motionsmith on Linux, Windows and macOS. Pushing a tag
-# like v0.1.0 also publishes a GitHub release with the three packages.
+# also publishes a GitHub release with the three packages. The tag is the
+# Version in about.ini with spaces as dashes ("BETA 8.131" → BETA-8.131).
 name: build
 
 on:
   push:
     branches: ["**"]
-    tags: ["v*"]
+    tags: ["**"]
   pull_request:
   workflow_dispatch:
 
@@ -94,12 +95,28 @@ jobs:
           path: target/release/Motionsmith.dmg
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/')
     needs: [linux, windows, macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: about.ini
+          sparse-checkout-cone-mode: false
+      - name: Version from about.ini
+        id: ver
+        run: |
+          v=$(sed -n 's/^Version *= *//p' about.ini | sed 's/[[:space:]]*$//')
+          tag=$(echo "$v" | tr ' ' '-')
+          if [ "$tag" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match about.ini Version \"$v\" (expected tag $tag)"
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          case "$v" in *[Bb][Ee][Tt][Aa]*|*[Aa][Ll][Pp][Hh][Aa]*|*[Rr][Cc]*) pre=true ;; *) pre=false ;; esac
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -112,5 +129,7 @@ jobs:
           mv dist/Motionsmith.dmg "dist/Motionsmith-$v-macos-arm64.dmg"
       - uses: softprops/action-gh-release@v2
         with:
+          name: Motionsmith ${{ steps.ver.outputs.version }}
+          prerelease: ${{ steps.ver.outputs.prerelease }}
           files: dist/*
           generate_release_notes: true
