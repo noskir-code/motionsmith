@@ -435,7 +435,7 @@ These are the defaults; you can change all of them in Preferences ▸ Shortcuts.
 | ← / → (Shift) | Previous / next frame (1 second) |
 | ↑ / ↓ | Previous / next edit point |
 | S or Ctrl+K | Split at playhead |
-| Del / Shift+Del | Delete / ripple delete |
+| Del or X / Shift+Del or Shift+X | Delete / ripple delete |
 | Ctrl+C / X / V / D | Copy / cut / paste at playhead / duplicate |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
 | M | Add marker |

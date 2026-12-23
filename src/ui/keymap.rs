@@ -202,6 +202,19 @@ impl Action {
         matches!(self, Save | SaveAs | OpenProject | Import | Produce | Preferences | NewProject | Fullscreen | CommandPalette)
     }
 
+    /// Keys added to the defaults after settings saved every action's keys:
+    /// those settings hold the default without them.
+    const ADDED: &'static [(Action, &'static str)] = &[(Action::Delete, "X"), (Action::RippleDelete, "Shift+X")];
+
+    /// The default bindings as saved before the `ADDED` keys existed.
+    fn defaults_before_additions(self) -> Vec<Binding> {
+        self.defaults()
+            .iter()
+            .filter(|k| !Self::ADDED.iter().any(|(a, added)| *a == self && added == *k))
+            .filter_map(|s| Binding::parse(s))
+            .collect()
+    }
+
     pub fn defaults(self) -> &'static [&'static str] {
         use Action::*;
         match self {
@@ -224,8 +237,8 @@ impl Action {
             Copy => &["Ctrl+C"],
             Paste => &["Ctrl+V"],
             Duplicate => &["Ctrl+D"],
-            Delete => &["Delete", "Backspace"],
-            RippleDelete => &["Shift+Delete", "Shift+Backspace"],
+            Delete => &["Delete", "Backspace", "X"],
+            RippleDelete => &["Shift+Delete", "Shift+Backspace", "Shift+X"],
             Split => &["S", "Ctrl+K"],
             SelectAll => &["Ctrl+A"],
             Deselect => &["Escape"],
@@ -374,14 +387,27 @@ impl Keymap {
         let mut km = Self::defaults();
         for a in Action::ALL {
             if let Some(list) = cfg.get(&a.id()) {
-                km.map.insert(a, list.iter().filter_map(|s| Binding::parse(s)).collect());
+                let saved: Vec<Binding> = list.iter().filter_map(|s| Binding::parse(s)).collect();
+                // settings from before keys were added to a default saved the
+                // old default: that isn't a choice, so the new keys apply
+                if saved == a.defaults_before_additions() {
+                    continue;
+                }
+                km.map.insert(a, saved);
             }
         }
         km
     }
 
+    /// Only the actions whose keys differ from the defaults, so later changes
+    /// to the defaults reach everyone who didn't change them.
     pub fn to_config(&self) -> BTreeMap<String, Vec<String>> {
-        Action::ALL.iter().map(|a| (a.id(), self.get(*a).iter().map(|b| b.to_config()).collect())).collect()
+        let defaults = Self::defaults();
+        Action::ALL
+            .iter()
+            .filter(|a| self.get(**a) != defaults.get(**a))
+            .map(|a| (a.id(), self.get(*a).iter().map(|b| b.to_config()).collect()))
+            .collect()
     }
 
     pub fn get(&self, a: Action) -> &[Binding] {
@@ -477,6 +503,21 @@ mod tests {
                 assert_eq!(Binding::parse(&b.to_config()), Some(b));
             }
         }
+    }
+
+    #[test]
+    fn old_saved_defaults_get_the_new_keys() {
+        // settings saved by an older version: every action, Delete without X
+        let mut cfg = Keymap::defaults().to_config();
+        assert!(cfg.is_empty(), "untouched keys aren't saved");
+        cfg.insert(Action::Delete.id(), vec!["Delete".into(), "Backspace".into()]);
+        cfg.insert(Action::RippleDelete.id(), vec!["Shift+Delete".into(), "Shift+Backspace".into()]);
+        let km = Keymap::from_config(&cfg);
+        assert!(km.get(Action::Delete).contains(&Binding::parse("X").unwrap()));
+        assert!(km.get(Action::RippleDelete).contains(&Binding::parse("Shift+X").unwrap()));
+        // a real choice is kept
+        cfg.insert(Action::Delete.id(), vec!["Delete".into()]);
+        assert_eq!(Keymap::from_config(&cfg).get(Action::Delete), &[Binding::parse("Delete").unwrap()]);
     }
 
     #[test]
